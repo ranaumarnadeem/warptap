@@ -170,20 +170,14 @@ def test_written_value_survives_switching_away_and_back_on_real_rtl(
     on real hardware, not just the Python oracle (already covered by Phase 3's sib_model
     tests and Phase 4's PDLInterpreter tests, neither of which touches real RTL).
 
-    **A real, separate bug found via this exact scenario during the retargeting shift-length
-    optimization plan, now fixed by the mux-arm-readback bug fix plan**: this test used to only
-    assert `rtl_observed == python_observed` (RTL agrees with the Python model) -- it never
-    checked the observed value against what was actually written. Adding a real
-    `pdl_verify.check_reads()` call here used to fail (confirmed both on this real RTL fixture
-    and in the Python model alone): `PDLInterpreter._target_layout`'s own comparison-value
-    construction assumed a matched `ScanMuxNode` arm's content sits wherever a uniform
-    position-order-then-reversed layout would place it -- wrong, confirmed against real RTL
-    (`tests/test_scan_mux_write_arm_readback_cross_sim.py`): the matched arm's own content
-    surfaces on the round's own *first* `width` chronological cycles, MSB-first, since
-    `rtl/scan_mux_cell.v`'s own `so` is a combinational passthrough of the matched arm's `so`
-    for as long as it stays matched -- not `sib_model.py`, which was the (wrong) initial
-    suspect. Now fixed (`_mux_arm_read_chronological_bits`); this assertion is the permanent
-    real-RTL regression test for it."""
+    This test used to assert only `rtl_observed == python_observed`, never the value read
+    against what was written. Adding `pdl_verify.check_reads()` failed, on this RTL and in the
+    Python model alike: the read expected arm1's content after mux_a's select register, where
+    `compose_bits` places it and the ICL describes it, but up to 0.0.7 `rtl/scan_mux_cell.v`'s
+    `so` passed the selected arm's scan-out around the register, so the content came out
+    first. `PDLInterpreter` was first changed to expect that order; the RTL now keeps the
+    register on the path instead (`tests/test_scan_mux_write_arm_readback_cross_sim.py` checks
+    the cycles), and this assertion is the real-RTL regression test for the read."""
     netlist, graph, root = _build_and_insert(fixtures_dir, yosys_command)
     pdl = PDLInterpreter(graph, root)
     pdl.iTarget("ctrl_write")
@@ -220,9 +214,8 @@ def test_same_arm_retargeted_twice_needs_no_redundant_round_on_real_rtl(
     cleanly, matching test_pdl_interpreter_scan_mux.py's own Python-model-only confirmation of
     the same round-count reduction.
 
-    Now also asserts check_reads() (mux-arm-readback bug fix plan) -- see test_written_value_
-    survives_switching_away_and_back_on_real_rtl's own docstring above for the real bug this
-    used to hit and how it's fixed."""
+    Also asserts check_reads(): see test_written_value_survives_switching_away_and_back_on_
+    real_rtl's docstring above for what that read used to run into."""
     netlist, graph, root = _build_and_insert(fixtures_dir, yosys_command)
     pdl = PDLInterpreter(graph, root)
     pdl.iTarget("ctrl_write")

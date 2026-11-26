@@ -117,19 +117,14 @@ def test_iapply_writes_and_reads_back_through_a_mux_arm():
     # 1 (IR-select) + 2 (first iApply: phase1 1 round + phase2) + 1 (second iApply: phase2
     # only) = 4, not the pre-fix 5.
     assert len(observed) == 1 + 2 + 1
-    # An earlier version of this test only verified the SHIFT SHAPE, not the read VALUE -- its
-    # own comment claimed "play() itself raises on a tdo/mask mismatch," which is false (tap_
-    # ir_play.play()'s own docstring says explicitly it never compares against op.tdo/op.mask
-    # -- that's pdl_verify.check_reads()'s job). Adding a real check_reads() call surfaced a
-    # real, separate bug (mux-arm-readback bug fix plan): PDLInterpreter._target_layout's own
-    # comparison-value construction assumed a matched ScanMuxNode arm's content sits wherever
-    # a uniform position-order-then-reversed layout would place it -- wrong, confirmed against
-    # real RTL (tests/test_scan_mux_write_arm_readback_cross_sim.py): the matched arm's own
-    # content actually surfaces on the round's own *first* `width` chronological cycles,
-    # MSB-first, since rtl/scan_mux_cell.v's own `so` is a combinational passthrough of the
-    # matched arm's `so` for as long as it stays matched. Now fixed
-    # (_mux_arm_read_chronological_bits) -- this assertion is the fast, RTL-free regression
-    # test for it.
+    # An earlier version of this test only verified the SHIFT SHAPE, not the read VALUE: its
+    # own comment claimed "play() itself raises on a tdo/mask mismatch," which is false
+    # (tap_ir_play.play() never compares against op.tdo/op.mask; pdl_verify.check_reads()
+    # does). Adding check_reads() showed arm1's content reaching TDO before mux_a's select
+    # register, not after it, where compose_bits places it: up to 0.0.7, rtl/scan_mux_cell.v's
+    # `so` passed the selected arm's scan-out around the select register, and PDLInterpreter
+    # placed this expectation to match. The RTL now keeps the register on the path, as the ICL
+    # describes, so the expectation comes from compose_bits like any other read's.
     results = check_reads(ir_ops, observed)
     assert len(results) == 1
     assert results[0].passed
