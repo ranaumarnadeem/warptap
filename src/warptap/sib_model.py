@@ -38,11 +38,11 @@ regardless of which arm is matched, exactly like a plain leaf SIB's (neither
 ``instrument_write.v`` nor ``bc1_shift_only.v`` gates capture_dr on ``select`` at all).
 
 **An always-on instrument** (a bare :class:`~warptap.icl_model.InstrumentNode` in a chain,
-``_AlwaysOnState`` here) is the cells a SIB-gated leaf uses, ``instrument_write.v`` or
-``bc1_shift_only.v`` chained bit 0 nearest TDI, without the SIB: it is in the live layout
-wherever its chain is (the top-level chain always, a SIB's nested chain while the SIB is open,
-an arm's nested chain while the arm is matched) and adds ``width`` bits there and no select
-bit. Its reset, capture and shift are a leaf's, ungated. A WRITE one commits on Update-DR when
+``_AlwaysOnState`` here) has the cells a SIB-gated leaf has (``instrument_write.v`` or
+``bc1_shift_only.v``, chained bit 0 nearest TDI) and no SIB. It is in the live layout wherever
+its chain is (the top-level chain always, a SIB's nested chain while the SIB is open, an arm's
+nested chain while the arm is matched), with ``width`` bits there and no select bit. Its
+reset, capture and shift are a leaf's, ungated. A WRITE one commits on Update-DR when
 its segment's commit gate is on, which ``update`` threads down beside ``parent_open`` as
 ``commit``: the network's instruction decode at the top level, SIB S's ``nested_select`` in S's
 nested chain, ``arm_select[k]`` in arm k's nested chain. Under an instruction that doesn't
