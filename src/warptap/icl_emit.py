@@ -345,10 +345,10 @@ def render_scan_mux_module(node: ScanMuxNode) -> str:
             f"    ScanInterface host{k} {{ Port fromArm{k}; Port toSI; Port toSEL{k}; }}"
         )
 
-    # SO's own single-bit source: rtl/scan_mux_cell.v's own `assign so = matched_old_c ?
-    # relay_so_c : shift_ff[0];` uses bit 0 -- NOT the MSB (see _scan_port_bit_ref's own
-    # docstring: this is a different real RTL structure from an instrument's own chained
-    # per-bit cells, and genuinely uses a different bit).
+    # SO's own single-bit source: rtl/scan_mux_cell.v's own `assign so = shift_ff[0];` uses
+    # bit 0, NOT the MSB (see _scan_port_bit_ref's own docstring: this is a different real RTL
+    # structure from an instrument's own chained per-bit cells, and genuinely uses a different
+    # bit).
     so_source = _scan_port_bit_ref("SELREG", width, 0)
     return (
         f"Module {module_name} {{\n"
@@ -400,9 +400,9 @@ def _scan_port_bit_ref(register_name: str, width: int, bit: int) -> str:
     already made once): an instrument's own last chained per-bit cell (``sib_insert.
     _insert_leaf_instrument_bits``'s own ``return prev_inst_so`` after its ``k == width - 1``
     iteration) is bit ``width - 1`` (the MSB), but ``rtl/scan_mux_cell.v``'s own ``assign so =
-    matched_old_c ? relay_so_c : shift_ff[0];`` uses bit ``0`` instead -- two different real
-    RTL structures, two different answers; callers pass their own confirmed bit index rather
-    than this function assuming one.
+    shift_ff[0];`` uses bit ``0`` instead: two different real RTL structures, two different
+    answers; callers pass their own confirmed bit index rather than this function assuming
+    one.
 
     Bare (no index at all) when ``width == 1``, matching :func:`render_sib_module_type`'s own
     always-1-bit ``SR`` reference -- indexing a definitely-1-bit register would be redundant,
