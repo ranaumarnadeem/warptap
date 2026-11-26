@@ -7,15 +7,27 @@ as one ``Instance warptap_instr_<name> Of warptap_instr_<name>`` in its chain wh
 and its ``SO`` taken by the next slot's ``SI``, the enclosing ``fromSO``/``fromArmK``, or ``tdo``.
 Under an AccessLink a top-level one is listed by its bare instance name, and its instance, with
 nothing left to bind, has an empty body.
+
+The parser tests read what the vendored ``icl_parser`` (code warptap didn't write) builds from the
+explicit-chain form: the instances and registers it elaborates, and the scan graph its retargeter
+is built from (``IclRegisterModel.icl_graph``), with every TDI-to-TDO sequence of register bits
+through it and the condition it derives for each register being on the path. The scans its
+retargeting solver picks are not used, as in ``test_icl_emit_scan_order.py``.
 """
 
 from __future__ import annotations
+
+import contextlib
+import io
+import re
+import sys
 
 import pytest
 
 from warptap.icl_emit import (
     INSTRUMENT_MODULE_PREFIX,
     SCAN_MUX_MODULE_PREFIX,
+    SIB_INSTANCE_PREFIX,
     IclEmitError,
     render_instrument_module,
     to_icl,
@@ -33,7 +45,7 @@ from warptap.icl_model import (
     validate_physical_graph,
 )
 from warptap.sib_plan import HierarchySpec, InstrumentSpec, build_sib_plan
-from warptap.tap_ports import TDO
+from warptap.tap_ports import TDI, TDO
 
 
 def _read(name, width=1):
@@ -283,3 +295,217 @@ def test_always_on_specs_from_build_sib_plan_sit_where_they_are_listed():
     linked = to_icl(graph, root)
     entries = ["warptap_instr_status", "warptap_sib_bank.client", "warptap_instr_mode"]
     assert _access_link_list(entries) in linked
+
+
+# What the vendored parser builds from the explicit-chain form.
+
+
+def _elaborate(ijtag_class, text: str, top: str, path):
+    path.write_text(text, encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()):  # the parser prints its progress
+        return ijtag_class(top, [str(path)])
+
+
+@pytest.fixture(scope="module")
+def parsed(icl_parser_module, tmp_path_factory):
+    """``parsed(case)``: the vendored parser's ``Ijtag`` for ``case``'s explicit-chain ICL, built
+    once per case for the tests below."""
+    directory = tmp_path_factory.mktemp("icl-always-on")
+    built = {}
+
+    def get(case):
+        if case not in built:
+            graph, root = CASES[case]()
+            text = to_icl(graph, root, include_access_link=False)
+            built[case] = _elaborate(icl_parser_module, text, root.name, directory / f"{case}.icl")
+        return built[case]
+
+    return get
+
+
+def _bits(instrument) -> tuple:
+    """An instrument's scan register bits, TDI side first, as the parser names them: ``SR`` for a
+    WRITE instrument (its ``DR`` is a DataRegister, off the scan path), ``DR`` for a READ one."""
+    register = "SR" if instrument.direction is InstrumentDirection.WRITE else "DR"
+    instance = f"{INSTRUMENT_MODULE_PREFIX}{instrument.name}"
+    return tuple(f"{instance}.{register}_{k:04d}" for k in range(instrument.width))
+
+
+def _select_bits(slot) -> tuple:
+    """A SIB's ``SR`` bit, or a mux's ``SELREG`` bits TDI side first (``SELREG[w-1:0]`` takes its
+    scan input into bit ``w-1`` and drives ``SO`` from bit 0)."""
+    if isinstance(slot, ScanMuxNode):
+        register = f"{SCAN_MUX_MODULE_PREFIX}{slot.mux_name}.SELREG"
+        return tuple(f"{register}_{k:04d}" for k in reversed(range(slot.select_width)))
+    return (f"{SIB_INSTANCE_PREFIX}{slot.sib_name}.SR_0000",)
+
+
+def _owners(slot) -> tuple:
+    """What holds a SIB's or a mux's gated content: the SIB itself, or each arm."""
+    return slot.arms if isinstance(slot, ScanMuxNode) else (slot,)
+
+
+def _content(owner) -> tuple:
+    """A SIB's or an arm's gated content, as a chain."""
+    return (owner.instrument,) if owner.instrument is not None else owner.nested
+
+
+def _expected_paths(chain) -> set:
+    """Every sequence of register bits ``chain`` can put on the scan path, one per setting of its
+    SIBs and muxes: an always-on register is always there; a SIB is its ``SR`` bit alone (closed)
+    or its content then its ``SR`` bit (open); a mux is one arm's content then its ``SELREG``."""
+    paths = {()}
+    for slot in chain:
+        if isinstance(slot, InstrumentNode):
+            options = {_bits(slot)}
+        else:
+            options = {
+                inner + _select_bits(slot)
+                for owner in _owners(slot)
+                for inner in _expected_paths(_content(owner))
+            }
+            if isinstance(slot, SibNode):
+                options.add(_select_bits(slot))
+        paths = {done + more for done in paths for more in options}
+    return paths
+
+
+def _expected_gates(chain, around: frozenset = frozenset()) -> dict:
+    """Register bit -> the select bits that decide whether it is on the scan path: those of every
+    SIB and mux around it. An always-on register adds none of its own."""
+    gates = {}
+    for slot in chain:
+        if isinstance(slot, InstrumentNode):
+            gates.update(dict.fromkeys(_bits(slot), around))
+            continue
+        select = _select_bits(slot)
+        gates.update(dict.fromkeys(select, around))
+        for owner in _owners(slot):
+            gates.update(_expected_gates(_content(owner), around | frozenset(select)))
+    return gates
+
+
+def _expected_inventory(chain) -> dict:
+    """Instance name -> (its scan registers, its data registers), each as name -> width."""
+    inventory = {}
+    for slot in chain:
+        if isinstance(slot, InstrumentNode):
+            instance = f"{INSTRUMENT_MODULE_PREFIX}{slot.name}"
+            if slot.direction is InstrumentDirection.WRITE:
+                inventory[instance] = ({"SR": slot.width}, {"DR": slot.width})
+            else:
+                inventory[instance] = ({"DR": slot.width}, {})
+            continue
+        if isinstance(slot, ScanMuxNode):
+            instance = f"{SCAN_MUX_MODULE_PREFIX}{slot.mux_name}"
+            inventory[instance] = ({"SELREG": slot.select_width}, {})
+        else:
+            inventory[f"{SIB_INSTANCE_PREFIX}{slot.sib_name}"] = ({"SR": 1}, {})
+        for owner in _owners(slot):
+            inventory.update(_expected_inventory(_content(owner)))
+    return inventory
+
+
+def _parser_inventory(ijtag) -> dict:
+    """The same, for the instances the parser elaborated in the top module."""
+    items = sys.modules[type(ijtag).__module__]
+    top = ijtag.icl_instance
+    assert not top.get_icl_item_type(items.IclScanRegister)
+    kinds = (items.IclScanRegister, items.IclDataRegister)
+    return {
+        instance.get_name(): tuple(
+            {item.get_name(): item.get_vector_size() for item in instance.get_icl_item_type(kind)}
+            for kind in kinds
+        )
+        for instance in top.get_icl_item_type(items.IclInstance)
+    }
+
+
+def _scan_graph(ijtag):
+    """The parser's scan graph, and its register bit nodes."""
+    graph = ijtag.ijtag_reg_model.icl_graph
+    return graph, {node for node, kind in graph.nodes(data="icl_type") if kind == "reg"}
+
+
+def _parser_paths(ijtag) -> set:
+    """Every TDI-to-TDO path in the parser's scan graph, as the register bits on it."""
+    import networkx
+
+    graph, registers = _scan_graph(ijtag)
+    sources = [node for node, degree in graph.in_degree() if degree == 0]
+    sinks = [node for node, degree in graph.out_degree() if degree == 0]
+    assert (sources, sinks) == ([f"{TDI}_0000"], [f"{TDO}_0000"])
+    return {
+        tuple(node for node in path if node in registers)
+        for path in networkx.all_simple_paths(graph, sources[0], sinks[0])
+    }
+
+
+_BIT = re.compile(r"[A-Za-z_][\w.]*_\d{4}\b")
+
+
+def _parser_gates(ijtag) -> dict:
+    """Register bit -> the bits its on-the-path condition in the parser's scan graph names, less
+    ``tdo``, which every condition there names."""
+    graph, registers = _scan_graph(ijtag)
+    return {
+        node: frozenset(_BIT.findall(graph.nodes[node]["expr_smt"])) - {f"{TDO}_0000"}
+        for node in registers
+    }
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_the_parser_elaborates_each_instrument_sib_and_mux_with_its_registers(case, parsed):
+    graph, _ = CASES[case]()
+    inventory = _parser_inventory(parsed(case))
+    assert inventory == _expected_inventory(graph.chain)
+    instruments = {name for name in inventory if name.startswith(INSTRUMENT_MODULE_PREFIX)}
+    assert instruments == {
+        f"{INSTRUMENT_MODULE_PREFIX}{instrument.name}" for instrument in iter_instruments(graph.chain)
+    }
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_the_parser_scan_paths_are_the_ones_the_graph_describes(case, parsed):
+    """Each always-on register is on every path through its segment, in its place, and no path
+    goes around it."""
+    graph, _ = CASES[case]()
+    assert _parser_paths(parsed(case)) == _expected_paths(graph.chain)
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_the_parser_gates_each_register_only_by_the_sibs_and_muxes_around_it(case, parsed):
+    """An always-on register has no select bit of its own; a top-level one is on the path
+    whenever the network is, its condition naming no select bit at all."""
+    graph, _ = CASES[case]()
+    gates = _parser_gates(parsed(case))
+    assert gates == _expected_gates(graph.chain)
+    top_level = [slot for slot in graph.chain if isinstance(slot, InstrumentNode)]
+    assert all(gates[bit] == frozenset() for slot in top_level for bit in _bits(slot))
+
+
+def _replace_once(text: str, old: str, new: str) -> str:
+    assert text.count(old) == 1, old
+    return text.replace(old, new)
+
+
+def test_control_the_parser_sees_an_always_on_register_moved_by_hand(icl_parser_module, tmp_path):
+    """Rewire ``top_middle``'s text to put its always-on register after the last SIB: the parser
+    then has it at the tail, so the path check above tells the places apart."""
+    graph, root = CASES["top_middle"]()
+    text = to_icl(graph, root, include_access_link=False)
+    moved = _replace_once(
+        text,
+        "warptap_instr_middle { InputPort SI = warptap_sib_first.SO; }",
+        "warptap_instr_middle { InputPort SI = warptap_sib_last.SO; }",
+    )
+    moved = _replace_once(
+        moved,
+        "warptap_sib { InputPort SI = warptap_instr_middle.SO;",
+        "warptap_sib { InputPort SI = warptap_sib_first.SO;",
+    )
+    moved = _replace_once(moved, "Source warptap_sib_last.SO;", "Source warptap_instr_middle.SO;")
+    paths = _parser_paths(_elaborate(icl_parser_module, moved, root.name, tmp_path / "moved.icl"))
+    first, middle, last = graph.chain
+    assert paths == _expected_paths((first, last, middle))
+    assert paths != _expected_paths(graph.chain)
