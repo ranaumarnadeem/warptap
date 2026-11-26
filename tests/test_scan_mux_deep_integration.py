@@ -172,32 +172,27 @@ def test_write_then_switch_arms_and_read_matches_real_rtl_and_python_model(
     second_ops = pdl.iApply()  # arm1 -> arm2 directly, open gate_status, then read
 
     ir_ops = _select_ijtag_access_ops() + first_ops + second_ops
-    python_observed, _reg = run_on_python(graph, ir_ops)
+    python_observed, reg = run_on_python(graph, ir_ops)
     rtl_observed = run_on_rtl(
         fixtures_dir, yosys_command, iverilog_command, vvp_command, netlist, ir_ops
     )
     assert rtl_observed == python_observed
 
-    # Deliberately NOT asserting raw post-sequence sib_po/po literals here (e.g.
-    # "mux_inner.po == [1, 0] for value 2"): a genuine, newly-confirmed generalization of the
-    # already-known WRITE-instrument read-back aliasing gotcha (see sib_model.py's own
-    # test_sib_insert_scan_mux_cross_sim.py-cited history) -- ANY further round that shifts
-    # through an already-committed SIB/mux position relays new content through it right up to
-    # that round's own update_dr, overwriting sib_po/po with whatever bit happened to be last
-    # in transit, not the original commit value. Confirmed directly: after this test's own
-    # second_ops (which shifts back through both gate_outer and mux_inner while reading
-    # status_read), mux_inner.po comes back as [1, 1] -- decimal 3, not the arm2 value 2 that
-    # was actually committed and used -- and gate_status.sib_po reads 0 even though it was
-    # genuinely open throughout the read. Neither is a bug: the RTL/Python cross-sim match
-    # above already proves the network behaved correctly; a raw register snapshot taken after
-    # further shifting has occurred is simply not a reliable proxy for "is X still open/
-    # matched" -- only immediately after the commit itself (before any further round), the
-    # convention every earlier phase's own such assertions already restrict themselves to
-    # (e.g. test_sib_overshift_scan_mux.py's own mux_slot.po check, taken right after phase 1
-    # and before phase 2 ever runs).
     results = check_reads(ir_ops, rtl_observed)
     assert len(results) == 1
     assert results[0].passed
+    # The whole read scan, TDO end first: gate_outer's bit, mux_inner's select register at 2
+    # (bit 0 first), gate_status's bit, then status_read.
+    assert rtl_observed[-1] == bits_to_int([1] + [0, 1] + [1] + [1])
+    # The model, which the RTL matched bit for bit, ends with the read's path still set.
+    # Before the select register was on the scan path, gate_outer closed on the first
+    # iApply's last scan, mux_inner never switched and gate_status never opened; the read
+    # passed only because its one compared bit happened to be 1.
+    gate_outer = reg._slots[0]
+    mux_inner = gate_outer.children[0]
+    assert gate_outer.sib_po == 1
+    assert mux_inner.po == [0, 1]  # value 2, bit 0 first
+    assert mux_inner.arms[1].children[0].sib_po == 1  # gate_status
 
 
 def test_mixed_sib_mux_network_round_trips_through_icl(icl_parser_module):
