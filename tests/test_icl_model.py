@@ -199,6 +199,38 @@ def test_validate_physical_graph_rejects_a_scan_mux_name_colliding_with_a_sib_na
         validate_physical_graph(PhysicalGraph(chain=(mux, sib)))
 
 
+def test_validate_physical_graph_rejects_one_instrument_name_under_two_sibs():
+    graph = PhysicalGraph(chain=(SibNode("sib_a", _instrument("dup")), SibNode("sib_b", _instrument("dup"))))
+    with pytest.raises(ICLModelError, match="instrument name 'dup'"):
+        validate_physical_graph(graph)
+
+
+def test_validate_physical_graph_rejects_a_repeated_instrument_name_at_any_depth_or_kind():
+    """Across nesting depths, between mux arms, and between an always-on slot and a SIB's own
+    instrument: one flat instrument namespace for the whole tree."""
+    deep = SibNode("sib_outer", None, nested=(SibNode("sib_inner", _instrument("x")),))
+    arms = ScanMuxNode("mux_a", select_width=1, arms=(_leaf_arm(0, "x"), _leaf_arm(1, "y")))
+    for graph in (
+        PhysicalGraph(chain=(deep, SibNode("sib_top", _instrument("x")))),
+        PhysicalGraph(chain=(ScanMuxNode("mux_b", select_width=1, arms=(_leaf_arm(0, "x"), _leaf_arm(1, "x"))),)),
+        PhysicalGraph(chain=(arms, SibNode("sib_h", None, nested=(_instrument("x"), _instrument("z"))))),
+        PhysicalGraph(chain=(_instrument("x"), _instrument("x"))),
+    ):
+        with pytest.raises(ICLModelError, match="instrument name 'x'"):
+            validate_physical_graph(graph)
+
+
+def test_validate_physical_graph_lets_an_instrument_share_a_slots_name():
+    """Slot names and instrument names are separate namespaces (open maps hold slot names,
+    PDL targets and held values hold instrument names). ICL import can give a SIB and its
+    instrument one name: instances warptap_a and warptap_instr_a both import as "a"."""
+    graph = PhysicalGraph(chain=(
+        SibNode("a", _instrument("a")),
+        ScanMuxNode("m", select_width=1, arms=(_leaf_arm(0, "m"), _leaf_arm(1, "n"))),
+    ))
+    validate_physical_graph(graph)  # must not raise
+
+
 def test_slot_name_reads_the_right_field_for_each_kind():
     mux = ScanMuxNode("mux_a", select_width=1, arms=(_leaf_arm(0, "a"), _leaf_arm(1, "b")))
     sib = SibNode("sib_a", _instrument("a"))

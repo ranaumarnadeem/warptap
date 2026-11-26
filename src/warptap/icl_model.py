@@ -196,7 +196,9 @@ class ICLModelError(WarptapError):
     :class:`PhysicalGraph` -- a :class:`SibNode`/:class:`ScanArm` with both ``instrument`` and
     ``nested`` populated, one with neither, one whose nested chain is a single always-on
     instrument (``instrument=`` says that), a ``sib_name``/``mux_name`` that repeats anywhere
-    else in the tree, or one of :class:`ScanMuxNode`'s own additional invariants (at least 2
+    else in the tree, an instrument name that repeats anywhere in the tree (instrument names
+    are their own namespace: an instrument may share a SIB's or a mux's name), or one of
+    :class:`ScanMuxNode`'s own additional invariants (at least 2
     arms, a valid ``select_width``, every arm's value(s) in range and unique within that mux,
     exactly one value per arm in v1). Every membership-based lookup used throughout
     retargeting/layout (``sib_retarget.py``, ``sib_layout.py``,
@@ -296,6 +298,16 @@ def validate_physical_graph(graph: PhysicalGraph) -> None:
 
     for top in graph.chain:
         _walk_slot(top)
+
+    # PDL targets, the dotted-address tree and held values all key an instrument by its name.
+    seen_instruments: set[str] = set()
+    for instrument in iter_instruments(graph.chain):
+        if instrument.name in seen_instruments:
+            raise ICLModelError(
+                f"instrument name {instrument.name!r} appears more than once in this tree "
+                "(every instrument name must be globally unique, not just per SIB)"
+            )
+        seen_instruments.add(instrument.name)
 
 
 class ModuleInstance(NamedTuple):
