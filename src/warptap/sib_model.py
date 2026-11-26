@@ -45,7 +45,9 @@ an arm's nested chain while the arm is matched) and adds ``width`` bits there an
 bit. Its reset, capture and shift are a leaf's, ungated. A WRITE one commits on Update-DR when
 its segment's commit gate is on, which ``update`` threads down beside ``parent_open`` as
 ``commit``: the network's instruction decode at the top level, SIB S's ``nested_select`` in S's
-nested chain, ``arm_select[k]`` in arm k's nested chain.
+nested chain, ``arm_select[k]`` in arm k's nested chain. Under an instruction that doesn't
+select the network, only the trailing run of top-level always-on cells can still move bits to
+TDO (``shift_unselected``).
 """
 
 from __future__ import annotations
@@ -432,22 +434,60 @@ class SibNetworkRegister:
         else:
             ref.slot.inst_shift_ff[ref.bit] = value
 
+    def _shift_cells(self, cells: list[_CellRef], incoming: int) -> int:
+        """One Shift-DR cycle through ``cells``, TDI side first: each cell takes the bit of the
+        cell before it, the first takes ``incoming``. Returns the last cell's bit from before
+        the shift, which is what TDO shows during this cycle."""
+        values = [self._read(ref) for ref in cells]
+        for ref, value in zip(cells, values):
+            self._write(ref, incoming)
+            incoming = value
+        return values[-1]
+
     def shift(self, tdi: int) -> int:
         layout = self._live_layout()
         if not layout:
             return tdi
-        values = [self._read(ref) for ref in layout]
-        tdo = values[-1]
-        incoming = tdi
-        for ref, val in zip(layout, values):
-            self._write(ref, incoming)
-            incoming = val
-        return tdo
+        return self._shift_cells(layout, tdi)
+
+    def shift_unselected(self, tdi: int) -> int:
+        """One Shift-DR cycle under an instruction that doesn't select the network:
+        SAMPLE/PRELOAD in a TAP inserted with ``ijtag_access_opcode=None``, where ``tap_core``
+        puts the network's tail on TDO. Returns the TDO bit as :meth:`shift` does, the tail
+        before this cycle's shift.
+
+        No SIB or mux cell moves (its ``select`` is off), and every instrument cell shifts
+        (``shift_dr`` reaches them ungated). TDO is the last top-level slot's ``so``, so the
+        only cells that can reach it are the trailing run of top-level always-on registers,
+        the ones after the last top-level SIB or mux. That run is what this shifts: its first
+        cell is fed by the frozen ``so`` of the slot before it (a SIB's ``sib_shift_ff``, a
+        mux's ``shift_ff[0]``), or by ``tdi`` when every top-level slot is always on. Without
+        such a run nothing moves and this returns :meth:`tail` (which raises for an empty
+        network).
+
+        The other instrument cells shift in the RTL too, and this leaves them alone. While the
+        network isn't selected a frozen SIB or mux keeps them off TDO, and nothing commits
+        (every WRITE commit gate includes the decode of the network's instruction). Before the
+        next network scan can shift or commit anything, its Capture-DR reloads every
+        instrument cell, so what these cells held after an unselected scan is never seen."""
+        start = len(self._slots)
+        while start and isinstance(self._slots[start - 1], _AlwaysOnState):
+            start -= 1
+        run = [_CellRef(slot, k) for slot in self._slots[start:] for k in range(slot.width)]
+        if not run:
+            return self.tail()
+        if start == 0:
+            feed = tdi
+        else:
+            before = self._slots[start - 1]
+            feed = self._read(_CellRef(before, 0 if isinstance(before, _MuxSlotState) else None))
+        return self._shift_cells(run, feed)
 
     def tail(self) -> int:
-        """The bit at the network's TDO end -- what the next ``shift`` presents at TDO --
+        """The bit at the network's TDO end, what the next :meth:`shift` presents at TDO,
         without shifting. In a TAP inserted with ``ijtag_access_opcode=None``, ``tap_core``
-        puts it on TDO under SAMPLE/PRELOAD too, which doesn't select the network."""
+        puts it on TDO under SAMPLE/PRELOAD too, which doesn't select the network; there
+        :meth:`shift_unselected` gives each cycle's TDO bit."""
         layout = self._live_layout()
         if not layout:
             raise ValueError("an empty network has no tail")

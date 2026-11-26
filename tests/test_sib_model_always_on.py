@@ -445,3 +445,107 @@ def test_a_write_register_in_a_mux_arm_follows_the_arm_not_an_enclosing_sib(name
     state = _always_on(graph.chain, reg._slots)[name]
     _round_to(reg, graph, {"mux_a": 1}, target=name, payload=0b10)  # sib_p closes
     assert state.inst_po == (_bits(0b10, 2) if commits else [0, 0])
+
+
+# --- shift_unselected: SAMPLE/PRELOAD in a TAP inserted with ijtag_access_opcode=None ---------
+
+
+def _state(obj):
+    """Every flip-flop and latch of the model's slot states, recursively, to compare."""
+    if isinstance(obj, list):
+        return [_state(item) for item in obj]
+    if type(obj).__module__ == SibNetworkRegister.__module__:
+        return {name: _state(getattr(obj, name)) for name in type(obj).__slots__}
+    return obj
+
+
+@pytest.mark.parametrize("sib_open", [True, False], ids=["sib_open", "sib_closed"])
+def test_shift_unselected_shifts_the_trailing_run_from_the_frozen_sib_before_it(sib_open):
+    """After sib_a, the run t1, t2 is all that moves: TDO shows t2's capture (0b011) and
+    t1's (0b01), last bit first, then sib_a's frozen sib_shift_ff on every cycle, never tdi
+    (fed its complement). Each cycle's bit is the tail before it. head, sib_a and sib_a's
+    instrument don't move."""
+    chain = (
+        _read("head", 2, 0b10), _sib("a", 2, 0b10), _read("t1", 2, 0b01), _read("t2", 3, 0b011),
+    )
+    reg, _graph, _opened = _opened_register(chain, {"sib_a": 1} if sib_open else {})
+    frozen = 1 if sib_open else 0
+    reg.capture_unselected()
+    before = _state(reg._slots[:2])
+    tdo = []
+    for _ in range(5 + 3):
+        tail = reg.tail()
+        tdo.append(reg.shift_unselected(1 - frozen))
+        assert tdo[-1] == tail
+    assert tdo == [0, 1, 1] + [0, 1] + [frozen] * 3
+    assert _state(reg._slots[:2]) == before
+
+
+@pytest.mark.parametrize("value", [1, 2])
+def test_shift_unselected_feeds_the_trailing_run_from_a_frozen_muxs_select_bit_0(value):
+    """After a selected mux the run's first cell is fed by the mux's so, bit 0 of its select
+    register: 1 for value 1 (0b01), 0 for value 2 (0b10). The register's other bit and tdi
+    (fed bit 0's complement) are the complement, so the stream shows which one feeds it. The
+    mux and its arm don't move."""
+    chain = (
+        ScanMuxNode("mux_a", select_width=2, arms=(
+            ScanArm(values=(1,), instrument=_read("m1", 3, 0b011)),
+            ScanArm(values=(2,), instrument=_read("m2", 2, 0b10)),
+        )),
+        _read("t", 3, 0b011),
+    )
+    reg, _graph, _opened = _opened_register(chain, {"mux_a": value})
+    reg.capture_unselected()
+    before = _state(reg._slots[0])
+    bit0 = value & 1
+    assert [reg.shift_unselected(1 - bit0) for _ in range(3 + 3)] == [0, 1, 1] + [bit0] * 3
+    assert _state(reg._slots[0]) == before
+
+
+def test_shift_unselected_shifts_an_all_always_on_chain_from_tdi():
+    """With no SIB or mux the whole chain is the trailing run, a plain shift register from
+    TDI: TDO shows q's last commit (0b110) and p's capture (0b01), last bit first, then tdi
+    five cycles late. Nothing commits."""
+    graph = PhysicalGraph(chain=(_read("p", 2, 0b01), _write("q", 3)))
+    reg = SibNetworkRegister(graph)
+    reg.reset()
+    _round_to(reg, graph, {}, target="q", payload=0b110)
+    reg.capture_unselected()
+    pattern = [1, 0, 0, 1, 1, 0, 1]
+    assert [reg.shift_unselected(bit) for bit in pattern] == [1, 1, 0] + [0, 1] + pattern[:2]
+    assert _always_on(graph.chain, reg._slots)["q"].inst_po == [0, 1, 1]
+
+
+# (chain, what to open): the last top-level slot is a SIB or a mux.
+_NO_TRAILING_RUN = {
+    "sib_at_the_end": ((_read("head", 2, 0b01), _sib("a", 1, 1)), {"sib_a": 1}),
+    "always_on_inside_the_last_sib": (
+        (SibNode("sib_h", None, nested=(_sib("x", 1), _read("aon", 2, 0b10))),),
+        {"sib_h": 1},
+    ),
+    "always_on_inside_the_last_mux": (
+        (
+            _read("head", 2, 0b01),
+            ScanMuxNode("mux_a", select_width=2, arms=(
+                ScanArm(values=(1,), instrument=_read("m1", 1)),
+                ScanArm(values=(2,), nested=(_read("in_arm", 2, 0b10), _sib("q", 1))),
+            )),
+        ),
+        {"mux_a": 2},
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", list(_NO_TRAILING_RUN))
+def test_shift_unselected_without_a_trailing_run_moves_nothing_and_shows_the_tail(shape):
+    """The last top-level slot's frozen so is TDO: every cycle shows tail() (1 after an open
+    SIB, 0 after a mux on value 2), whatever tdi is, and no cell moves, the always-on ones
+    before it or inside it included."""
+    chain, target = _NO_TRAILING_RUN[shape]
+    reg, _graph, _opened = _opened_register(chain, target)
+    reg.capture_unselected()
+    before = _state(reg._slots)
+    tail = reg.tail()
+    assert tail == (0 if shape == "always_on_inside_the_last_mux" else 1)
+    assert [reg.shift_unselected(bit) for bit in (0, 1, 1, 0, 1)] == [tail] * 5
+    assert _state(reg._slots) == before
