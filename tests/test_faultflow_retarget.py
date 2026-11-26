@@ -195,7 +195,7 @@ def test_chain_width_resolves_for_an_instrument_behind_a_hierarchy_sib():
         patterns, {0: "ctrl_deep"}, graph, root, clock_port="sysclk", clock_pulse_count=1
     )
     phase2 = [op for op in ops if isinstance(op, ShiftDR)][-1]
-    # sib_deep's 3 content bits sit nearest TDI once sib_bank and sib_ctrl_deep are open.
+    # ctrl_deep's 3 content bits sit nearest TDI once sib_bank and sib_ctrl_deep are open.
     assert _payload_position_bits(phase2)[0:3] == [1, 1, 0]  # reversed([0, 1, 1])
 
 
@@ -225,7 +225,10 @@ def test_chain_width_resolves_for_instruments_in_scan_mux_arms():
     unload = [{"load_seqs": {}, "expected_unload": {"1": [True, False, False, False]}, "capture_pi_values": {}}]
     ops = retarget_faultflow_patterns(unload, chains, graph, root, clock_port="sysclk", clock_pulse_count=1)
     read = [op for op in ops if isinstance(op, ShiftDR)][-1]
-    assert bin(read.mask).count("1") == 2  # status's own 2 bits, the padding stripped
+    # status's own 2 bits, the padding stripped. A scan through the selected arm shows
+    # mux_a's 2-bit select register first, so they are the scan's last two TDO cycles.
+    assert read.bits == 2 + 2
+    assert read.mask == 0b1100
 
 
 def test_multiple_patterns_each_get_their_own_pulsepin():
