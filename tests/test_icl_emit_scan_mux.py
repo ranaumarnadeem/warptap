@@ -61,7 +61,7 @@ def test_scan_out_port_stays_scalar_sourcing_bit_zero_of_selreg():
     SELREG -- confirmed real ICL convention (a ScanRegister-sourced ScanOutPort/ScanInSource
     always indexes exactly one bit, regardless of the register's own width; see
     _scan_port_bit_ref's own docstring) and confirmed real RTL fact (rtl/scan_mux_cell.v's own
-    `assign so = matched_old_c ? relay_so_c : shift_ff[0];` uses bit 0, not the MSB). An
+    `assign so = shift_ff[0];` uses bit 0, not the MSB). An
     earlier version of this function widened SO to match SELREG's own width instead -- that
     satisfied the vendored icl_parser's own permissive port_size==source_size check but wasn't
     standard ICL, caught by a real upstream maintainer's review, not by that checker."""
