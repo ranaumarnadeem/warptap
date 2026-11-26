@@ -199,10 +199,10 @@ def _import_tap_core(
     mod.set_module_attribute("keep", 1)
 
 
-def _check_capture_sync(instrument, owner_desc: str) -> None:
+def _check_capture_sync(instrument, gate_desc: str) -> None:
     if instrument.capture_sync and instrument.direction is InstrumentDirection.WRITE:
         raise SibInsertError(
-            f"instrument {instrument.name!r} (gated by {owner_desc}) is a WRITE instrument "
+            f"instrument {instrument.name!r} ({gate_desc}) is a WRITE instrument "
             "with capture_sync -- only a READ instrument captures from a signal"
         )
 
@@ -224,7 +224,7 @@ def _insert_leaf_instrument_bits(
     top_mod: Module,
     instrument,
     *,
-    owner_desc: str,
+    gate_desc: str,
     instance_prefix: str,
     entry_bits: list[Bit],
     select_bits: list,
@@ -248,7 +248,7 @@ def _insert_leaf_instrument_bits(
     width = instrument.width
     if width < 1:
         raise SibInsertError(
-            f"instrument {instrument.name!r} (gated by {owner_desc}) has width {width} -- "
+            f"instrument {instrument.name!r} ({gate_desc}) has width {width} -- "
             "an instrument needs at least 1 bit"
         )
     direction = instrument.direction
@@ -256,15 +256,15 @@ def _insert_leaf_instrument_bits(
     signal_bits = instrument.signal_bits
     if signal_bits and len(signal_bits) != width:
         raise SibInsertError(
-            f"instrument {instrument.name!r} (gated by {owner_desc}) has "
+            f"instrument {instrument.name!r} ({gate_desc}) has "
             f"{len(signal_bits)} signal_bits but width {width}"
         )
     if direction is InstrumentDirection.WRITE and not signal_bits:
         raise SibInsertError(
-            f"instrument {instrument.name!r} (gated by {owner_desc}) is a WRITE instrument "
+            f"instrument {instrument.name!r} ({gate_desc}) is a WRITE instrument "
             "with no signal_bits -- nothing for it to drive"
         )
-    _check_capture_sync(instrument, owner_desc)
+    _check_capture_sync(instrument, gate_desc)
 
     prev_inst_so: list[Bit] = entry_bits
     for k in range(width):
@@ -419,7 +419,7 @@ def _insert_chain(
                     # documented on sib_cell.v's own nested_select output.
                     arm_final_so = _insert_leaf_instrument_bits(
                         top_mod, arm.instrument,
-                        owner_desc=arm_owner_desc,
+                        gate_desc=f"gated by {arm_owner_desc}",
                         instance_prefix=f"{mux_instance}_arm{k}",
                         entry_bits=nested_si_bits, select_bits=arm_select_bits[k : k + 1],
                         base_attributes={"warptap_mux_name": slot.mux_name, "warptap_arm_index": k},
@@ -517,7 +517,7 @@ def _insert_chain(
                     f"instrument {slot.instrument.name!r} (gated by {slot.sib_name!r}) is a "
                     "WRITE instrument with no signal_bits -- nothing for it to drive"
                 )
-            _check_capture_sync(slot.instrument, repr(slot.sib_name))
+            _check_capture_sync(slot.instrument, f"gated by {slot.sib_name!r}")
 
             nested_so_bits = top_mod.new_wire(1, name=f"{sib_instance}_nested_so")
             prev_inst_so: list[Bit] = nested_si_bits
