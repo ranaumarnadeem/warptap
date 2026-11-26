@@ -166,6 +166,7 @@ from warptap.icl_model import (
     OneHotDataGroup,
     PhysicalGraph,
     ScanMuxNode,
+    iter_instruments,
     validate_one_hot_data_group,
 )
 from warptap.tap_ports import TCK, TDI, TDO, TMS, TRST_N
@@ -705,29 +706,11 @@ def render_sib_instances(
     return lines
 
 
-def _collect_instruments(chain, seen: dict) -> None:
-    """Recursively walk a chain (and any nested sub-chains, including inside a
-    :class:`~warptap.icl_model.ScanMuxNode`'s own arms) collecting each distinct leaf
-    instrument by name, first-seen order -- mirrors :func:`_render_chain_instances`'s own
-    traversal shape."""
-    for node in chain:
-        if isinstance(node, ScanMuxNode):
-            for arm in node.arms:
-                if arm.nested:
-                    _collect_instruments(arm.nested, seen)
-                elif arm.instrument is not None and arm.instrument.name not in seen:
-                    seen[arm.instrument.name] = arm.instrument
-        elif node.nested:
-            _collect_instruments(node.nested, seen)
-        elif node.instrument is not None and node.instrument.name not in seen:
-            seen[node.instrument.name] = node.instrument
-
-
 def _collect_scan_muxes(chain, seen: dict) -> None:
     """Recursively walk a chain (and any nested sub-chains, including inside a
     :class:`~warptap.icl_model.ScanMuxNode`'s own arms) collecting each distinct
-    :class:`~warptap.icl_model.ScanMuxNode` by name, first-seen order -- mirrors
-    :func:`_collect_instruments`'s own traversal shape."""
+    :class:`~warptap.icl_model.ScanMuxNode` by name, first-seen order, in the order
+    :func:`~warptap.icl_model.iter_instruments` walks instruments."""
     for node in chain:
         if isinstance(node, ScanMuxNode):
             if node.mux_name not in seen:
@@ -810,7 +793,8 @@ def to_icl(
     for mux in seen_muxes.values():
         module_type_blocks.append(render_scan_mux_module(mux))
     seen_instruments: dict = {}
-    _collect_instruments(graph.chain, seen_instruments)
+    for instrument in iter_instruments(graph.chain):  # first occurrence of each name
+        seen_instruments.setdefault(instrument.name, instrument)
     for instrument in seen_instruments.values():
         module_type_blocks.append(render_instrument_module(instrument))
 

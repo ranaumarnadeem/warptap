@@ -80,6 +80,7 @@ from warptap.icl_model import (
     PhysicalGraph,
     ScanMuxNode,
     SibNode,
+    iter_instruments,
     validate_physical_graph,
 )
 from warptap.pdl_interpreter import PDLInterpreter
@@ -363,7 +364,7 @@ def build_integrity_program(
     if margin < 1:
         raise TapIntegrityError(f"margin must be >= 1, got {margin}")
     validate_physical_graph(graph)
-    instruments = _instruments(graph.chain)
+    instruments = {ins.name: ins for ins in iter_instruments(graph.chain)}
     live_names = _live_instruments(instruments, live)
     values = dict(live_values or {})
     unknown = sorted(set(values) - live_names)
@@ -415,21 +416,6 @@ def check_integrity(program: IntegrityProgram, observed_tdo: Sequence[object]) -
             failed.add(cycle.test)
             failures.append(IntegrityFailure(cycle.test, index, cycle.tdo, value))
     return IntegrityResult(passed=not failures, compared=compared, failures=tuple(failures))
-
-
-def _instruments(chain: tuple) -> dict[str, InstrumentNode]:
-    found: dict[str, InstrumentNode] = {}
-    for slot in chain:
-        if isinstance(slot, ScanMuxNode):
-            for arm in slot.arms:
-                if arm.instrument is not None:
-                    found[arm.instrument.name] = arm.instrument
-                found.update(_instruments(arm.nested))
-        else:
-            if slot.instrument is not None:
-                found[slot.instrument.name] = slot.instrument
-            found.update(_instruments(slot.nested))
-    return found
 
 
 def _live_instruments(

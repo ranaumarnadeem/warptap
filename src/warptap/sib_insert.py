@@ -71,7 +71,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from warptap.errors import WarptapError
-from warptap.icl_model import ChainSlot, InstrumentDirection, PhysicalGraph, ScanMuxNode, SibNode
+from warptap.icl_model import (
+    ChainSlot,
+    InstrumentDirection,
+    PhysicalGraph,
+    ScanMuxNode,
+    SibNode,
+    iter_instruments,
+)
 from warptap.netlist import Bit, Module, Netlist
 from warptap.tap_model import (
     DEFAULT_TDO_DRIVE,
@@ -211,20 +218,6 @@ def _write_cell(clr_n_bits: list[Bit] | None) -> tuple[str, dict[str, str], dict
     if clr_n_bits is None:
         return _INSTRUMENT_WRITE, {}, {}
     return _INSTRUMENT_WRITE_CLR, {"clr_n": "input"}, {"clr_n": clr_n_bits}
-
-
-def _instruments(chain: tuple[ChainSlot, ...]):
-    """Every instrument of a chain, nested sub-chains and scan-mux arms included."""
-    for slot in chain:
-        if isinstance(slot, ScanMuxNode):
-            for arm in slot.arms:
-                if arm.instrument is not None:
-                    yield arm.instrument
-                yield from _instruments(arm.nested)
-        else:
-            if slot.instrument is not None:
-                yield slot.instrument
-            yield from _instruments(slot.nested)
 
 
 def _insert_leaf_instrument_bits(
@@ -746,7 +739,7 @@ def insert_sib_network(
     _import_template(netlist, _SIB_CELL, yosys_command=yosys_command)
     _import_template(netlist, _INSTRUMENT_WRITE, yosys_command=yosys_command)
     # Only on request, so a network without capture_sync comes out exactly as before.
-    if any(instrument.capture_sync for instrument in _instruments(graph.chain)):
+    if any(instrument.capture_sync for instrument in iter_instruments(graph.chain)):
         _import_template(netlist, _BC1_SHIFT_ONLY_SYNC, yosys_command=yosys_command)
     if chip_reset is not None:
         _import_template(netlist, _INSTRUMENT_WRITE_CLR, yosys_command=yosys_command)

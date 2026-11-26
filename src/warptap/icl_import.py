@@ -153,6 +153,7 @@ from warptap.icl_model import (
     ScanArm,
     ScanMuxNode,
     SibNode,
+    iter_instruments,
     validate_physical_graph,
 )
 
@@ -657,27 +658,6 @@ class _Builder:
         return node
 
 
-def _collect_instrument_children(chain) -> List[ModuleInstance]:
-    """Recursively walk a chain (and any nested sub-chains, including inside a
-    :class:`~warptap.icl_model.ScanMuxNode`'s own arms) collecting each leaf instrument as a
-    flat :class:`~warptap.icl_model.ModuleInstance` sibling -- mirrors
-    :mod:`warptap.sib_plan`'s own flat ``ModuleInstance`` tree regardless of SIB-nesting depth,
-    the direction ``icl_emit.py``'s own ``_collect_instruments`` walks."""
-    children: List[ModuleInstance] = []
-    for node in chain:
-        if isinstance(node, ScanMuxNode):
-            for arm in node.arms:
-                if arm.nested:
-                    children.extend(_collect_instrument_children(arm.nested))
-                else:
-                    children.append(ModuleInstance(name=arm.instrument.name))
-        elif node.nested:
-            children.extend(_collect_instrument_children(node.nested))
-        else:
-            children.append(ModuleInstance(name=node.instrument.name))
-    return children
-
-
 def _construct_ijtag(icl_parser_module, top_module: str, icl_paths: List[Path]):
     """``icl_parser_module(top_module, icl_paths, build_register_model=False)``, with the
     parser's exceptions translated into an :class:`IclImportError` carrying its message: an
@@ -805,9 +785,10 @@ def import_icl(
         validate_physical_graph(graph)
     except ICLModelError as exc:
         raise IclImportError(f"the imported network breaks warptap's model: {exc}") from exc
+    # One flat child per instrument, whatever its depth, as sib_plan builds the tree.
     root = ModuleInstance(
         name=top_module.rpartition("::")[2],
-        children=tuple(_collect_instrument_children(chain)),
+        children=tuple(ModuleInstance(name=ins.name) for ins in iter_instruments(chain)),
     )
     return graph, root
 

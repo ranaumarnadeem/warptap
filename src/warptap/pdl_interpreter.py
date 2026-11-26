@@ -29,6 +29,7 @@ from warptap.icl_model import (
     ModuleInstance,
     PhysicalGraph,
     ScanMuxNode,
+    iter_instruments,
     resolve_dotted_address,
 )
 from warptap.pdl_history import (
@@ -129,10 +130,9 @@ def _read_mask_bits(total_bits: int, offset: int, low: int, high: int) -> list[i
 def _find_instrument(chain: tuple, instrument_name: str) -> Optional[InstrumentNode]:
     """The :class:`~warptap.icl_model.InstrumentNode` named ``instrument_name`` anywhere in
     ``chain``, recursing into a nested ``SibNode.nested`` sub-chain or a
-    :class:`~warptap.icl_model.ScanMuxNode`'s own arms (nested or leaf) -- properly recursive,
-    mirroring :func:`~warptap.icl_emit._collect_instruments`'s own established traversal shape
-    (single-target/early-return here instead of collecting every instrument into a ``seen``
-    dict). Two real callers need this: ``iApply``'s own write-instrument-payload-defaulting fix
+    :class:`~warptap.icl_model.ScanMuxNode`'s own arms (nested or leaf): the first match of
+    :func:`~warptap.icl_model.iter_instruments`, the instrument walk every consumer shares.
+    Two real callers need this: ``iApply``'s own write-instrument-payload-defaulting fix
     needs a target's real ``direction`` regardless of nesting depth or mux-gating, and
     ``_resolve_field`` needs a target's declared ``aliases`` for ``iWrite``/``iRead``'s own
     named-sub-field resolution (Stage 15) -- the latter used to go through a since-deleted,
@@ -141,23 +141,7 @@ def _find_instrument(chain: tuple, instrument_name: str) -> Optional[InstrumentN
     ``AttributeError`` for any graph containing a ``ScanMuxNode`` at all (it unconditionally
     accessed ``node.instrument``, which ``ScanMuxNode`` has no such attribute for) -- fixed by
     routing both callers through this one, already-correct traversal instead."""
-    for node in chain:
-        if isinstance(node, ScanMuxNode):
-            for arm in node.arms:
-                if arm.instrument is not None and arm.instrument.name == instrument_name:
-                    return arm.instrument
-                if arm.nested:
-                    found = _find_instrument(arm.nested, instrument_name)
-                    if found is not None:
-                        return found
-        else:
-            if node.instrument is not None and node.instrument.name == instrument_name:
-                return node.instrument
-            if node.nested:
-                found = _find_instrument(node.nested, instrument_name)
-                if found is not None:
-                    return found
-    return None
+    return next((ins for ins in iter_instruments(chain) if ins.name == instrument_name), None)
 
 
 def _resolve_field(graph: PhysicalGraph, instrument_name: str, field: str) -> tuple[int, int]:
