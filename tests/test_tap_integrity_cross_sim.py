@@ -1,10 +1,10 @@
 """Integrity programs played on real inserted RTL (tap_integrity's own oracle is the Python
 model; this is where it meets tap_core.v and the SIB/mux/instrument cells).
 
-Positive: the program for a network passes on that network's RTL -- flat with a live READ
-instrument (real_signal.v's status_out, masked), nested, a ScanMux with that instrument in an
-arm, and a ScanMux with stub arms, whose every bit is compared -- with EXTEST or with
-IJTAG_ACCESS selecting it. Negative: a program built for a different network (wrong width,
+Positive: the program for a network passes on that network's RTL, with EXTEST or with
+IJTAG_ACCESS selecting it: flat with a live READ instrument (real_signal.v's status_out,
+masked), nested, a ScanMux with that instrument in an arm, and a ScanMux with stub arms, whose
+every bit is compared. Negative: a program built for a different network (wrong width,
 swapped order, a missing SIB) or a different TAP (IDCODE value, IR width, the other network
 instruction) fails, naming the first test that sees the difference.
 """
