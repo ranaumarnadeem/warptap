@@ -306,3 +306,100 @@ def test_scan_mux_arm_without_instrument_or_nested_raises():
         layout_bit_length(graph, {"mux_a": 0})
     with pytest.raises(NotImplementedError, match="mux_a"):
         compose_bits(graph, {"mux_a": 0}, {"mux_a": 0})
+
+
+# --- always-on instruments: in the path whenever their segment is, no select bit ------------
+
+
+def test_top_level_always_on_contributes_its_width_in_every_configuration():
+    graph = PhysicalGraph(chain=(_instrument("aon", width=3), SibNode("sib_a", _instrument("a", width=2))))
+    assert layout_bit_length(graph, frozenset()) == 3 + 1
+    assert layout_bit_length(graph, frozenset({"sib_a"})) == 3 + (2 + 1)
+
+
+def test_compose_bits_top_level_always_on_target_gets_the_payload_and_no_select_bit():
+    graph = PhysicalGraph(chain=(_instrument("aon", width=3),))
+    bits = compose_bits(graph, frozenset(), frozenset(), target_instrument="aon", payload_value=0b110)
+    assert bits == [0, 1, 1]  # LSB first, nearest TDI
+    assert len(bits) == layout_bit_length(graph, frozenset())
+
+
+def test_top_level_always_on_slots_around_a_sib():
+    graph = PhysicalGraph(chain=(
+        _instrument("head", width=2),
+        SibNode("sib_a", _instrument("a", width=3)),
+        _instrument("tail", width=1),
+    ))
+    assert layout_bit_length(graph, frozenset()) == 2 + 1 + 1
+    assert layout_bit_length(graph, frozenset({"sib_a"})) == 2 + (3 + 1) + 1
+    # head: 2 zero bits; sib_a closed now, opened by this round; tail: the payload.
+    bits = compose_bits(graph, frozenset(), {"sib_a": 1}, target_instrument="tail", payload_value=1)
+    assert bits == [0, 0, 1, 1]
+
+
+def test_always_on_registers_in_series_behind_a_sib_count_only_while_it_is_open():
+    graph = PhysicalGraph(chain=(
+        SibNode("sib_h", None, nested=(_instrument("first", width=2), _instrument("second", width=3))),
+    ))
+    assert layout_bit_length(graph, frozenset()) == 1
+    assert layout_bit_length(graph, frozenset({"sib_h"})) == 2 + 3 + 1
+    opened = {"sib_h": 1}
+    bits = compose_bits(graph, opened, opened, target_instrument="second", payload_value=0b011)
+    # first: 2 zero bits; second: 3 payload bits, LSB first; then sib_h's own bit.
+    assert bits == [0, 0, 1, 1, 0, 1]
+    # Closed now: no content in the path, only sib_h's bit (opening it).
+    assert compose_bits(graph, frozenset(), opened, target_instrument="second", payload_value=0b011) == [1]
+
+
+def test_always_on_beside_sibs_in_a_segment():
+    graph = PhysicalGraph(chain=(
+        SibNode("sib_h", None, nested=(
+            SibNode("sib_x", _instrument("x", width=2)),
+            _instrument("aon", width=3),
+            SibNode("sib_y", _instrument("y", width=1)),
+        )),
+    ))
+    assert layout_bit_length(graph, {"sib_h": 1}) == 1 + 3 + 1 + 1
+    opened = {"sib_h": 1, "sib_x": 1}
+    assert layout_bit_length(graph, opened) == (2 + 1) + 3 + 1 + 1
+    bits = compose_bits(graph, opened, opened, target_instrument="aon", payload_value=0b101)
+    # sib_x: 2 zero bits and its bit; aon: the payload; sib_y: closed; sib_h's bit.
+    assert bits == [0, 0, 1, 1, 0, 1, 0, 1]
+    assert len(bits) == layout_bit_length(graph, opened)
+
+
+def _mux_with_always_on_arms() -> PhysicalGraph:
+    mux = ScanMuxNode("mux_a", select_width=2, arms=(
+        ScanArm(values=(1,), nested=(_instrument("p", width=2), SibNode("sib_q", _instrument("q", width=1)))),
+        ScanArm(values=(2,), nested=(_instrument("r", width=1), _instrument("s", width=2))),
+    ))
+    return PhysicalGraph(chain=(mux,))
+
+
+def test_always_on_in_a_mux_arm_counts_only_while_the_arm_is_matched():
+    graph = _mux_with_always_on_arms()
+    assert layout_bit_length(graph, {}) == 2
+    assert layout_bit_length(graph, {"mux_a": 1}) == 2 + 1 + 2  # p, sib_q closed, select
+    assert layout_bit_length(graph, {"mux_a": 2}) == 1 + 2 + 2  # r, s, select
+    bits = compose_bits(graph, {"mux_a": 2}, {"mux_a": 2}, target_instrument="s", payload_value=0b10)
+    # r: 1 zero bit; s: the payload, LSB first; select field 2 = 0b10, MSB first.
+    assert bits == [0, 0, 1, 1, 0]
+    assert len(bits) == layout_bit_length(graph, {"mux_a": 2})
+
+
+def test_target_instrument_places_the_payload_where_target_sib_does():
+    graph = PhysicalGraph(chain=(
+        SibNode("sib_a", _instrument("a", width=3)),
+        ScanMuxNode("mux_m", select_width=2, arms=(_leaf_arm(1, "m1", width=2), _leaf_arm(2, "m2", width=3))),
+    ))
+    opened = {"sib_a": 1, "mux_m": 2}
+    for sib, instrument in (("sib_a", "a"), ("mux_m", "m2")):
+        by_instrument = compose_bits(graph, opened, opened, target_instrument=instrument, payload_value=0b101)
+        assert by_instrument == compose_bits(graph, opened, opened, target_sib=sib, payload_value=0b101)
+        assert by_instrument != compose_bits(graph, opened, opened)
+
+
+def test_target_sib_and_target_instrument_together_raise():
+    graph = PhysicalGraph(chain=(SibNode("sib_a", _instrument("a", width=1)),))
+    with pytest.raises(ValueError, match="target_sib"):
+        compose_bits(graph, {"sib_a": 1}, {"sib_a": 1}, target_sib="sib_a", target_instrument="a")

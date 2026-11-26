@@ -11,6 +11,9 @@ this static form specifically because phase 1's shift length must be computed fr
 was open *before* this ``iApply`` -- before any register object reflecting the new state
 exists.
 
+An always-on instrument (a bare :class:`~warptap.icl_model.InstrumentNode` in a chain)
+contributes its ``width`` bits wherever its chain is live, and has no select bit.
+
 Deliberately not shared with ``_live_layout()`` -- exactly two occurrences (that live read,
 this static one) is the textbook "rule of three" case for duplication over premature sharing,
 the same reasoning ``sib_insert.py`` already gives for duplicating ``_import_template`` rather
@@ -21,7 +24,7 @@ from __future__ import annotations
 
 from typing import Optional, Union
 
-from warptap.icl_model import ChainSlot, PhysicalGraph, ScanArm, ScanMuxNode
+from warptap.icl_model import ChainSlot, InstrumentNode, PhysicalGraph, ScanArm, ScanMuxNode
 
 
 def _normalize_open(open_set: Union[frozenset, dict]) -> dict:
@@ -77,13 +80,19 @@ def layout_bit_length(graph: PhysicalGraph, open_sibs: Union[frozenset, dict]) -
     (``tests/test_scan_mux_cell_cross_sim.py``), not an assumption -- switching a mux to a
     different arm in one round still has to carry the currently-matched arm's own content
     width as extra (dummy) cycles, exactly mirroring how closing an open SIB still carries
-    that SIB's own soon-to-be-abandoned content width rather than 0."""
+    that SIB's own soon-to-be-abandoned content width rather than 0.
+
+    An always-on instrument contributes its ``width`` bits wherever its chain is live: always
+    at the top level, in a SIB's nested chain while that SIB is open, in an arm's nested chain
+    while that arm is matched. It has no select bit."""
     open_map = _normalize_open(open_sibs)
 
     def _walk(chain: tuple[ChainSlot, ...]) -> int:
         total = 0
         for node in chain:
-            if isinstance(node, ScanMuxNode):
+            if isinstance(node, InstrumentNode):
+                total += node.width
+            elif isinstance(node, ScanMuxNode):
                 total += node.select_width
                 value = open_map.get(node.mux_name)
                 if value is not None:
@@ -116,6 +125,7 @@ def compose_bits(
     open_after: Union[frozenset, dict],
     *,
     target_sib: str | None = None,
+    target_instrument: str | None = None,
     payload_value: int = 0,
 ) -> list[int]:
     """TDI-nearest-first bit list (same convention as ``SibNetworkRegister._live_layout()``:
@@ -137,12 +147,8 @@ def compose_bits(
     Per SIB slot:
     - Physically open, a hierarchy slot (``node.nested`` populated): contributes its own
       sub-chain's bits (recursively, same rule one level deeper), then its own select bit.
-    - Physically open, a leaf slot: contributes its instrument's ``width`` content bits, then
-      its own select bit. If this slot is ``target_sib``, content bits are the real payload
-      (LSB first: bit ``k`` is ``(payload_value >> k) & 1``, nearest ``nested_si`` first --
-      matching ``sib_insert.py``'s own per-bit wiring order); otherwise content bits are ``0``
-      (don't-care -- ``bc1_shift_only.v`` has no update latch, so garbage shifted through a
-      non-target instrument here has no lasting effect).
+    - Physically open, a leaf slot: contributes its instrument's ``width`` content bits (see
+      the content rule below), then its own select bit.
     - Physically closed (``sib_name not in open_now``): contributes just its own select bit --
       there is no content (instrument or nested) in the chain to shift through.
     - Either way, the select bit itself is ``1`` if ``sib_name in open_after`` else ``0``.
@@ -150,9 +156,9 @@ def compose_bits(
     Per :class:`~warptap.icl_model.ScanMuxNode` slot:
     - Content bits, if ``open_now``'s value matches a declared arm (the *currently matched*
       arm -- see ``layout_bit_length``'s own docstring for why, confirmed by the RTL spike):
-      that arm's own recursive content (or ``0``s if it isn't ``target_sib``/doesn't contain
-      it), same rules as a SIB leaf/hierarchy slot above. No content at all if unmatched
-      (bypassing), exactly like a closed SIB.
+      that arm's own recursive content, or its instrument's content bits, same rules as a SIB
+      hierarchy/leaf slot above. No content at all if unmatched (bypassing), exactly like a
+      closed SIB.
     - Then ``select_width`` select-field bits encoding ``open_after``'s value for this mux (0
       if absent, i.e. bypass) -- **MSB first** in this position-ordered list, the reverse of
       the LSB-first instrument-content convention above. Confirmed via
@@ -162,20 +168,39 @@ def compose_bits(
       instrument content is, so it has its own, genuinely different bit-to-position mapping --
       not an inconsistency, a real structural difference confirmed against
       ``tests/test_scan_mux_cell_cross_sim.py``'s own passing stimulus.
+
+    Per always-on slot (a bare :class:`~warptap.icl_model.InstrumentNode` in a live chain):
+    its ``width`` content bits (content rule below), and no select bit.
+
+    Content rule: the target's content bits are the payload, LSB first (bit ``k`` is
+    ``(payload_value >> k) & 1``, nearest TDI first, matching ``sib_insert.py``'s own per-bit
+    wiring order). ``target_sib`` names the target by the slot that gates it: a leaf SIB, or a
+    mux whose matched arm is a leaf. ``target_instrument`` names it by instrument name, which
+    also reaches an always-on instrument. At most one of the two may be given (``ValueError``
+    otherwise); a target whose content isn't live for ``open_now`` gets nothing. Every other
+    content bit is ``0`` (don't-care for a READ instrument: ``bc1_shift_only.v`` has no update
+    latch).
     """
+    if target_sib is not None and target_instrument is not None:
+        raise ValueError(
+            "compose_bits takes target_sib or target_instrument, not both "
+            f"(got target_sib={target_sib!r}, target_instrument={target_instrument!r})"
+        )
     open_now_map = _normalize_open(open_now)
     open_after_map = _normalize_open(open_after)
 
-    def _leaf_content_bits(instrument, owner: str, is_target: bool) -> list[int]:
+    def _content_bits(instrument, owner: str, gated_target: bool) -> list[int]:
         _require_leaf_or_nested(owner, instrument, ())
-        if is_target:
+        if gated_target or instrument.name == target_instrument:
             return [(payload_value >> k) & 1 for k in range(instrument.width)]
         return [0] * instrument.width
 
     def _walk(chain: tuple[ChainSlot, ...]) -> list[int]:
         bits: list[int] = []
         for node in chain:
-            if isinstance(node, ScanMuxNode):
+            if isinstance(node, InstrumentNode):
+                bits.extend(_content_bits(node, f"always-on instrument {node.name!r}", False))
+            elif isinstance(node, ScanMuxNode):
                 value = open_now_map.get(node.mux_name)
                 arm = _matching_arm(node, value) if value is not None else None
                 if arm is not None:
@@ -184,7 +209,7 @@ def compose_bits(
                     else:
                         owner = f"ScanMux {node.mux_name!r}'s matched arm (value {value})"
                         is_target = node.mux_name == target_sib
-                        bits.extend(_leaf_content_bits(arm.instrument, owner, is_target))
+                        bits.extend(_content_bits(arm.instrument, owner, is_target))
                 target = open_after_map.get(node.mux_name, 0)
                 bits.extend((target >> k) & 1 for k in range(node.select_width - 1, -1, -1))
             else:
@@ -195,7 +220,7 @@ def compose_bits(
                     else:
                         is_target = node.sib_name == target_sib
                         bits.extend(
-                            _leaf_content_bits(node.instrument, f"SIB {node.sib_name!r}", is_target)
+                            _content_bits(node.instrument, f"SIB {node.sib_name!r}", is_target)
                         )
                 bits.append(select_bit)
         return bits
