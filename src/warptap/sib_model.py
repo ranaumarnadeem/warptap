@@ -51,6 +51,32 @@ def _value_of(bits: List[int]) -> int:
     return sum(b << k for k, b in enumerate(bits))
 
 
+# One instrument's cells: a leaf SIB's or a leaf arm's ``width``, ``capture_value``,
+# ``direction``, ``inst_shift_ff`` and ``inst_po``, bit k at index k.
+
+
+def _clear_cells(cells) -> None:
+    """``trst_n``: every shift and update flip-flop to 0."""
+    cells.inst_shift_ff = [0] * cells.width
+    cells.inst_po = [0] * cells.width
+
+
+def _capture_cells(cells) -> None:
+    """Capture-DR: a WRITE instrument's cells load ``inst_po`` (``instrument_write.v``'s
+    ``shift_ff <= po``, reading back the last commit), a READ instrument's its
+    ``capture_value``. Ungated: neither cell gates ``capture_dr`` on ``select``."""
+    if cells.direction is InstrumentDirection.WRITE:
+        cells.inst_shift_ff = list(cells.inst_po)
+    else:
+        cells.inst_shift_ff = [(cells.capture_value >> k) & 1 for k in range(cells.width)]
+
+
+def _commit_cells(cells) -> None:
+    """Update-DR with the cells' commit gate on: ``instrument_write.v``'s ``po <= shift_ff``.
+    The caller decides the gate."""
+    cells.inst_po = list(cells.inst_shift_ff)
+
+
 def _make_chain(nodes: tuple) -> List[Union["_SlotState", "_MuxSlotState"]]:
     return [_MuxSlotState(n) if isinstance(n, ScanMuxNode) else _SlotState(n) for n in nodes]
 
@@ -156,16 +182,14 @@ class SibNetworkRegister:
                     if arm.children is not None:
                         self._reset_chain(arm.children)
                     else:
-                        arm.inst_shift_ff = [0] * arm.width
-                        arm.inst_po = [0] * arm.width
+                        _clear_cells(arm)
             else:
                 slot.sib_shift_ff = 0
                 slot.sib_po = 0
                 if slot.children is not None:
                     self._reset_chain(slot.children)
                 else:
-                    slot.inst_shift_ff = [0] * slot.width
-                    slot.inst_po = [0] * slot.width
+                    _clear_cells(slot)
 
     def capture(self) -> None:
         """A slot's own self-capture (``sib_shift_ff <= sib_po``, or a mux's whole
@@ -194,24 +218,15 @@ class SibNetworkRegister:
                     arm_active = parent_open and matched_value in arm.values
                     if arm.children is not None:
                         self._capture_chain(arm.children, parent_open=arm_active)
-                    elif arm.direction is InstrumentDirection.WRITE:
-                        for k in range(arm.width):
-                            arm.inst_shift_ff[k] = arm.inst_po[k]
                     else:
-                        for k in range(arm.width):
-                            arm.inst_shift_ff[k] = (arm.capture_value >> k) & 1
+                        _capture_cells(arm)
             else:
                 if parent_open:
                     slot.sib_shift_ff = slot.sib_po
                 if slot.children is not None:
                     self._capture_chain(slot.children, parent_open=slot.sib_po)
                 else:
-                    if slot.direction is InstrumentDirection.WRITE:
-                        for k in range(slot.width):
-                            slot.inst_shift_ff[k] = slot.inst_po[k]
-                    else:
-                        for k in range(slot.width):
-                            slot.inst_shift_ff[k] = (slot.capture_value >> k) & 1
+                    _capture_cells(slot)
 
     def capture_unselected(self) -> None:
         """Capture-DR under an instruction that doesn't select the network (IDCODE, BYPASS, or
@@ -227,18 +242,12 @@ class SibNetworkRegister:
                 for arm in slot.arms:
                     if arm.children is not None:
                         self._capture_leaves(arm.children)
-                    elif arm.direction is InstrumentDirection.WRITE:
-                        arm.inst_shift_ff = list(arm.inst_po)
                     else:
-                        arm.inst_shift_ff = [
-                            (arm.capture_value >> k) & 1 for k in range(arm.width)
-                        ]
+                        _capture_cells(arm)
             elif slot.children is not None:
                 self._capture_leaves(slot.children)
-            elif slot.direction is InstrumentDirection.WRITE:
-                slot.inst_shift_ff = list(slot.inst_po)
             else:
-                slot.inst_shift_ff = [(slot.capture_value >> k) & 1 for k in range(slot.width)]
+                _capture_cells(slot)
 
     def update(self) -> None:
         """A slot's own ``sib_po <= sib_shift_ff`` commit (or a mux's whole ``po <= shift_ff``
@@ -280,8 +289,7 @@ class SibNetworkRegister:
                     if arm.children is not None:
                         self._update_chain(arm.children, parent_open=arm_matched_before)
                     elif arm.direction is InstrumentDirection.WRITE and stays_matched:
-                        for k in range(arm.width):
-                            arm.inst_po[k] = arm.inst_shift_ff[k]
+                        _commit_cells(arm)
             else:
                 old_po = slot.sib_po
                 stays_open = parent_open and old_po and slot.sib_shift_ff
@@ -289,10 +297,8 @@ class SibNetworkRegister:
                     slot.sib_po = slot.sib_shift_ff
                 if slot.children is not None:
                     self._update_chain(slot.children, parent_open=parent_open and old_po)
-                else:
-                    if slot.direction is InstrumentDirection.WRITE and stays_open:
-                        for k in range(slot.width):
-                            slot.inst_po[k] = slot.inst_shift_ff[k]
+                elif slot.direction is InstrumentDirection.WRITE and stays_open:
+                    _commit_cells(slot)
 
     def _live_layout(self) -> list[_CellRef]:
         """TDI-side-first list of every currently-live flip-flop: a closed/bypassing slot
