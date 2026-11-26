@@ -329,6 +329,7 @@ def _insert_chain(
     *,
     entry_bits: list[Bit],
     select_bits: list,
+    commit_bits: list,
     tck_bits: list[Bit],
     trst_n_bits: list[Bit],
     capture_dr_bits: list[Bit],
@@ -350,6 +351,13 @@ def _insert_chain(
     populated) recurses instead, with its own ``nested_si``/``nested_active`` becoming the
     recursive call's ``entry_bits``/``select_bits`` and its returned final ``so`` becoming
     this slot's own ``nested_so``.
+
+    ``commit_bits`` is the chain's commit gate, for a WRITE register that sits in the chain
+    itself with no SIB of its own: the decode again for the top-level chain, the SIB's
+    ``nested_select`` for a SIB's nested chain, ``arm_select[k]`` for arm k's nested chain.
+    The last two are true only across an Update-DR that leaves the chain in the scan path,
+    the gate a leaf WRITE instrument of that SIB or arm already gets.
+
     Returns the chain's own final ``so`` bits, threaded as the next slot's (or the caller's)
     ``entry_bits``."""
     prev_so = entry_bits
@@ -404,6 +412,7 @@ def _insert_chain(
                     arm_final_so = _insert_chain(
                         netlist, top_mod, arm.nested,
                         entry_bits=nested_si_bits, select_bits=arm_active_bits[k : k + 1],
+                        commit_bits=arm_select_bits[k : k + 1],
                         tck_bits=tck_bits, trst_n_bits=trst_n_bits,
                         capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits,
                         update_dr_bits=update_dr_bits,
@@ -490,6 +499,7 @@ def _insert_chain(
             nested_so_bits = _insert_chain(
                 netlist, top_mod, slot.nested,
                 entry_bits=nested_si_bits, select_bits=nested_active_bits,
+                commit_bits=nested_select_bits,
                 tck_bits=tck_bits, trst_n_bits=trst_n_bits,
                 capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits,
                 update_dr_bits=update_dr_bits,
@@ -814,7 +824,7 @@ def insert_sib_network(
 
     prev_so = _insert_chain(
         netlist, top_mod, graph.chain,
-        entry_bits=tdi_bits, select_bits=ijtag_select_bits,
+        entry_bits=tdi_bits, select_bits=ijtag_select_bits, commit_bits=ijtag_select_bits,
         tck_bits=tck_bits, trst_n_bits=trst_n_bits,
         capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits, update_dr_bits=update_dr_bits,
         port_bits_by_name=port_bits_by_name, detached_bits_by_port=detached_bits_by_port,
