@@ -11,6 +11,8 @@ hand-building a compose_bits sequence the way tests/test_sib_model_scan_mux.py's
 
 from __future__ import annotations
 
+import pytest
+
 from warptap.icl_model import (
     Alias,
     InstrumentDirection,
@@ -19,6 +21,7 @@ from warptap.icl_model import (
     PhysicalGraph,
     ScanArm,
     ScanMuxNode,
+    SibNode,
 )
 from warptap.pdl_interpreter import PDLInterpreter
 from warptap.pdl_verify import check_reads
@@ -114,19 +117,14 @@ def test_iapply_writes_and_reads_back_through_a_mux_arm():
     # 1 (IR-select) + 2 (first iApply: phase1 1 round + phase2) + 1 (second iApply: phase2
     # only) = 4, not the pre-fix 5.
     assert len(observed) == 1 + 2 + 1
-    # An earlier version of this test only verified the SHIFT SHAPE, not the read VALUE -- its
-    # own comment claimed "play() itself raises on a tdo/mask mismatch," which is false (tap_
-    # ir_play.play()'s own docstring says explicitly it never compares against op.tdo/op.mask
-    # -- that's pdl_verify.check_reads()'s job). Adding a real check_reads() call surfaced a
-    # real, separate bug (mux-arm-readback bug fix plan): PDLInterpreter._target_layout's own
-    # comparison-value construction assumed a matched ScanMuxNode arm's content sits wherever
-    # a uniform position-order-then-reversed layout would place it -- wrong, confirmed against
-    # real RTL (tests/test_scan_mux_write_arm_readback_cross_sim.py): the matched arm's own
-    # content actually surfaces on the round's own *first* `width` chronological cycles,
-    # MSB-first, since rtl/scan_mux_cell.v's own `so` is a combinational passthrough of the
-    # matched arm's `so` for as long as it stays matched. Now fixed
-    # (_mux_arm_read_chronological_bits) -- this assertion is the fast, RTL-free regression
-    # test for it.
+    # An earlier version of this test only verified the SHIFT SHAPE, not the read VALUE: its
+    # own comment claimed "play() itself raises on a tdo/mask mismatch," which is false
+    # (tap_ir_play.play() never compares against op.tdo/op.mask; pdl_verify.check_reads()
+    # does). Adding check_reads() showed arm1's content reaching TDO before mux_a's select
+    # register, not after it, where compose_bits places it: up to 0.0.7, rtl/scan_mux_cell.v's
+    # `so` passed the selected arm's scan-out around the select register, and PDLInterpreter
+    # placed this expectation to match. The RTL now keeps the register on the path, as the ICL
+    # describes, so the expectation comes from compose_bits like any other read's.
     results = check_reads(ir_ops, observed)
     assert len(results) == 1
     assert results[0].passed
@@ -183,3 +181,88 @@ def test_iwrite_with_field_resolves_through_a_scan_mux_arm():
     pdl.iTarget("arm1")
     pdl.iWrite(0b11, field="hi")  # bits[3:2]
     assert pdl._pending_writes == {"arm1": 0b1100}
+
+
+def _write_mux(name: str) -> ScanMuxNode:
+    return ScanMuxNode(
+        name, select_width=2,
+        arms=(
+            ScanArm(values=(1,), instrument=_instrument("arm1", 3, direction=InstrumentDirection.WRITE)),
+            ScanArm(values=(2,), instrument=_instrument("arm2", 2, direction=InstrumentDirection.WRITE)),
+        ),
+    )
+
+
+def _sib_after_mux_graph_and_root(shape: str) -> tuple[PhysicalGraph, ModuleInstance]:
+    """arm1/arm2 behind mux_a, and sib_after (READ instrument ``after``, capturing 0b101) next
+    on mux_a's TDO side: at the top level, inside a SIB, or inside another mux's arm."""
+    after = SibNode("sib_after", _instrument("after", 3, capture_value=0b101))
+    children = [ModuleInstance("arm1"), ModuleInstance("arm2"), ModuleInstance("after")]
+    if shape == "top_level":
+        chain = (_write_mux("mux_a"), after)
+    elif shape == "inside_sib":
+        chain = (SibNode("sib_outer", None, nested=(_write_mux("mux_a"), after)),)
+    else:
+        outer = ScanMuxNode(
+            "mux_outer", select_width=2,
+            arms=(
+                ScanArm(values=(1,), nested=(_write_mux("mux_a"), after)),
+                ScanArm(values=(2,), instrument=_instrument("side", 1)),
+            ),
+        )
+        chain = (outer,)
+        children.append(ModuleInstance("side"))
+    return PhysicalGraph(chain=chain), ModuleInstance("top", children=tuple(children))
+
+
+def _slot(slots: list, name: str):
+    """The model's SIB or mux slot named ``name``, at any depth."""
+    for slot in slots:
+        if name in (getattr(slot, "sib_name", None), getattr(slot, "mux_name", None)):
+            return slot
+        chains = [arm.children for arm in slot.arms] if hasattr(slot, "arms") else [slot.children]
+        for chain in chains:
+            found = _slot(chain, name) if chain else None
+            if found is not None:
+                return found
+    return None
+
+
+@pytest.mark.parametrize("shape", ["top_level", "inside_sib", "inside_mux_arm"])
+def test_a_sib_after_a_selected_mux_opens_and_reads(shape):
+    """The second iApply's first scan deselects mux_a and opens sib_after, whose bit it reaches
+    through arm1 and mux_a's select register (and, inside a SIB or an arm, before that
+    parent's own bit or select register); its second reads after."""
+    graph, root = _sib_after_mux_graph_and_root(shape)
+    pdl = PDLInterpreter(graph, root)
+    pdl.iTarget("arm1")
+    pdl.iWrite(0b101)
+    pdl.iApply()
+    pdl.iTarget("after")
+    pdl.iRead(0b101)
+    pdl.iApply()
+
+    ir_ops = _select_ijtag_access_ops() + pdl.program
+    observed, reg = run_on_python(graph, ir_ops)
+    assert [r.passed for r in check_reads(ir_ops, observed)] == [True]
+    assert _slot(reg._slots, "sib_after").sib_po == 1
+
+
+def test_an_arm_reads_back_through_the_select_register_with_a_sib_after_the_mux():
+    """Reading arm1 back: sib_after's bit, closed, is the scan's first TDO bit, mux_a's select
+    register the next two, and arm1's content the last three."""
+    graph, root = _sib_after_mux_graph_and_root("top_level")
+    pdl = PDLInterpreter(graph, root)
+    pdl.iTarget("arm1")
+    pdl.iWrite(0b110)
+    pdl.iApply()
+    pdl.iTarget("arm1")
+    pdl.iRead(0b110)
+    pdl.iApply()
+
+    ir_ops = _select_ijtag_access_ops() + pdl.program
+    observed, reg = run_on_python(graph, ir_ops)
+    assert [r.passed for r in check_reads(ir_ops, observed)] == [True]
+    # sib_after closed (0), select register at 1 (bit 0 first), then arm1's 0b110, MSB first.
+    assert observed[-1] == 0b011010
+    assert _slot(reg._slots, "mux_a").po == [1, 0]

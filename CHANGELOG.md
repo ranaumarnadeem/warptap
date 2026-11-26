@@ -5,6 +5,40 @@ implementation stage.
 
 ## [Unreleased]
 
+### Behavior changes
+
+- **The inserted ScanMux keeps its select register on the scan path while an arm is
+  selected.** `rtl/scan_mux_cell.v`'s `so` is now bit 0 of the select register in every
+  state; while an arm was selected it was the arm's own scan-out, which left the register off
+  the path. A scan through a selected mux now shifts out the select register's bits first (bit
+  0 first), then the arm's content, as the emitted ICL (`SELREG` fed from the mux, `SO` from
+  `SELREG[0]`) and `sib_layout` always described it; before, the content came first.
+  `SibNetworkRegister` and `PDLInterpreter` follow the RTL, so for a network with a ScanMux
+  the TDO that PDL reads and integrity programs expect changes: patterns and programs built by
+  0.0.7 that scan through a selected mux don't match a design inserted by this version, and
+  the other way round. With EXTEST selecting the network, SAMPLE/PRELOAD shows a selected mux
+  at the network's tail as bit 0 of its select register, held for the whole scan, where it
+  showed the arm's scan-out. The emitted ICL is unchanged. The private
+  `pdl_interpreter._mux_arm_read_chronological_bits` is gone, and `_target_layout` returns
+  `(offset, width)`.
+
+### Fixed
+
+- **Anything on the TDO side of a selected ScanMux got the wrong bits.** With the select
+  register off the path, every slot after a selected mux toward TDO (a SIB or mux after it in
+  the same chain, the SIB or outer mux it sits in, and whatever follows those) received each
+  bit `select_width` cycles earlier than `sib_layout` and the ICL place it, and could not be
+  set independently of the select register. `SibNetworkRegister` mirrored the RTL, so the two
+  agreed, but every scan `PDLInterpreter` or `build_overshift_ops` composed through a selected
+  mux fed those slots the wrong values: a PDL program that selected an arm and then targeted a
+  SIB after the mux left that SIB closed and failed its read, and an over-shift probe's
+  sentinel came back `select_width` cycles early. Every other test that simulated a mux put it
+  at the end of the chain, where nothing follows it, except
+  `tests/test_scan_mux_deep_integration.py`, a mux inside a SIB, whose read passed by
+  coincidence: the SIB closed on the first `iApply`, the mux never switched, and the one bit
+  the read compared happened to match. That test now checks the state the read left, and
+  `tests/test_scan_mux_downstream_cross_sim.py` covers a SIB after a selected mux on RTL.
+
 ## [0.0.7] - 2026-11-22
 
 ### Behavior changes
@@ -770,6 +804,10 @@ Upgrading from 0.0.2 changes what the inserted TAP does. Check these first.
   with a dedicated `_mux_arm_read_chronological_bits`, confirmed on real RTL in the two tests
   that had deliberately documented-but-skipped this exact check
   (`test_sib_insert_scan_mux_cross_sim.py`). The plain-`SibNode` case was never affected.
+  Superseded after 0.0.7: the passthrough was itself the bug (see [Unreleased]).
+  `rtl/scan_mux_cell.v` now keeps the select register on the path, a read sees the arm's
+  content after it, where `compose_bits` placed it, and `_mux_arm_read_chronological_bits` is
+  gone.
 - **Fixed: a read-only `iApply` of an already-open `WRITE` instrument silently zeroed its own
   stored value for any later read.** Broader than the "same instrument twice with no
   intervening target" footgun the retargeting shift-length optimization plan already fixed:

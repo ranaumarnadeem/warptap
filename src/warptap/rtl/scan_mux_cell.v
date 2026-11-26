@@ -24,14 +24,15 @@
 // empirically by tests/test_scan_mux_cell_cross_sim.py, not just reasoned here.
 //
 // `so` (this cell's own contribution to whatever's next in the outer chain, toward TDO) is
-// NOT simply `shift_ff[0]` unconditionally the way a plain SEL_WIDTH-bit shift register
-// (ir_shift) would read out -- that would introduce up to SEL_WIDTH-1 cycles of extra,
-// un-accounted-for latency once matched (the internal register's own queueing depth),
-// breaking the exact TDI-nearest-first bit-count arithmetic every other part of this network
-// relies on. Instead `so` is a combinational choice: the matched arm's own `arm_so[k]`
-// directly (zero extra delay, exactly mirroring sib_cell.v's `nested_so` relay) while
-// matched, or this cell's own register's LSB (the plain-shift-register readout) while
-// bypassing.
+// `shift_ff[0]` in every state, the way `ir_shift` reads out. While an arm is matched the scan
+// path therefore runs through that arm, then this register, then on toward TDO: the order the
+// emitted ICL gives (`ScanRegister SELREG { ScanInSource MUX; }`, `ScanOutPort SO { Source
+// SELREG[0]; }`) and the order sib_layout.py counts (the matched arm's content, then SEL_WIDTH
+// bits). At SEL_WIDTH=1 it is sib_cell.v's own `assign so = shift_ff;`, so the reduction above
+// holds for `so` too. Up to warptap 0.0.7 `so` was the matched arm's `arm_so[k]` directly
+// while matched, leaving this register off the path: whatever followed the mux toward TDO got
+// each bit SEL_WIDTH cycles before the layout placed it, and could not be set independently
+// of this register.
 //
 // Decode/shift logic uses `generate`/`genvar` and reduction operators, NOT a `for` loop
 // inside an `always` block (an earlier version did, and passed its own direct-iverilog
@@ -58,8 +59,8 @@ module scan_mux_cell #(
     parameter [ARMS*SEL_WIDTH-1:0] ARM_VALUES = 0
 ) (
     input  wire            si,             // serial input, chained from the previous element
-    output wire            so,              // this cell's own live select-field content, or
-                                              // (while matched) the matched arm's relayed so
+    output wire            so,              // bit 0 of this cell's own select-field register,
+                                              // matched or not
     input  wire [ARMS-1:0] arm_so,          // scan-out fed back from each of the ARMS arms
     output wire            nested_si,       // = si, fanned to every arm unconditionally
     output wire [ARMS-1:0] arm_select,      // per-arm nested_select equivalent: stays-matched
@@ -133,6 +134,6 @@ module scan_mux_cell #(
         end
     endgenerate
 
-    assign so = matched_old_c ? relay_so_c : shift_ff[0];
+    assign so = shift_ff[0];
     assign nested_si = si;
 endmodule

@@ -5,32 +5,24 @@ that's Phase 5's job, cross-simulating a real inserted network against this same
 Mirrors ``test_sib_layout.py``'s own ``_mux_graph()`` shape and values where convenient, so the
 two files' numbers cross-check each other.
 
-**Two real bugs this file's own debugging found, both only once Phase 5's real RTL cross-sim
-disagreed with this file's own (self-consistently wrong) expectations:**
-
-1. ``SibNetworkRegister._read`` originally gave every select-field bit position independent,
-   unconditional read access to its own ``shift_ff[k]``. That's correct for bit 0 (the
-   register's own LSB) but wrong for every other bit: ``rtl/scan_mux_cell.v``'s own `so` is
-   wired to bit 0 (or the matched arm's relay) specifically -- bits 1..SEL_WIDTH-1 are purely
-   internal, cascaded-through but never externally observable. Fixed in
-   ``SibNetworkRegister._live_so``.
-2. That same relay, once a matched arm (leaf OR nested) is involved, makes the mux's own
-   read-back position ALIAS the exact same underlying register as the arm's own last content
-   cell/nested SIB's own bit -- an interaction ``sib_layout.compose_bits``' own simple bit-list
-   prediction doesn't model at all (it has no concept of two chain positions sharing storage).
-   Slicing a fed-and-observed round's own trace at a fixed offset (mirroring
-   ``pdl_interpreter._target_layout``'s own offset/width, matching how real ``iApply``/
-   ``iRead`` verifies a target) works fine for the flat, single-arm-value cases Phase 5's own
-   real RTL cross-sim covers (``tests/test_sib_insert_scan_mux_cross_sim.py``), but breaks
-   down for a wider WRITE arm or a nested one -- not yet fully root-caused, and not needed to
-   be: this file verifies those cases via direct internal-state inspection instead (mirroring
-   ``test_sib_insert_cross_sim.py``'s own established
-   ``test_sib_network_register_captures_only_the_open_slots_instrument_bits`` pattern), which
-   sidesteps the aliasing question entirely. The full round-trip-via-real-iApply/iRead path
-   remains authoritatively proven correct by Phase 5's own real RTL tests.
+A selected mux's select register is on the scan path, after the arm's content and before
+whatever follows the mux, where ``rtl/scan_mux_cell.v``'s ``so`` (bit 0 of the register) and
+the emitted ICL put it, so the live network is a plain shift register of
+``layout_bit_length`` bits. The delay-line and readout-order tests at the end check that, for
+a mux at the TDO end and for one with a SIB after it at the top level, inside a SIB and
+inside another mux's arm. Up to 0.0.7 the RTL's ``so`` passed the selected arm's scan-out
+around the register, and the model mirrored it (``SibNetworkRegister._live_so``): the
+register's position read back the arm's last cell, every slot after the mux received its bits
+``select_width`` cycles early, and slicing a round's trace at ``_target_layout``'s offset
+didn't recover a wider WRITE arm's or a nested arm's value. That is why the older tests here
+check internal state (``inst_po``, ``sib_po``) instead of a read-back trace.
 """
 
 from __future__ import annotations
+
+import random
+
+import pytest
 
 from warptap.icl_model import (
     InstrumentDirection,
@@ -42,6 +34,7 @@ from warptap.icl_model import (
 )
 from warptap.sib_layout import compose_bits, layout_bit_length
 from warptap.sib_model import SibNetworkRegister
+from warptap.sib_retarget import stage_open_sequence
 
 
 def _instrument(
@@ -160,3 +153,93 @@ def test_scan_mux_with_a_nested_arm_recurses_like_a_hierarchy_sib():
     assert inner_slot.sib_name == "sib_inner"
     assert inner_slot.sib_po == 1  # really opened, not just claimed
     assert inner_slot.inst_shift_ff == [0, 1]  # capture_value 0b10, LSB first
+
+
+def _read_mux(name: str) -> ScanMuxNode:
+    return ScanMuxNode(
+        name, select_width=2,
+        arms=(
+            ScanArm(values=(1,), instrument=_instrument(f"{name}_arm1", 3, capture_value=0b011)),
+            ScanArm(values=(2,), instrument=_instrument(f"{name}_arm2", 2, capture_value=0b10)),
+        ),
+    )
+
+
+def _sib_after() -> SibNode:
+    return SibNode("sib_after", _instrument("after", 3, capture_value=0b101))
+
+
+# (chain, what to open, the live length that leaves): a mux with nothing after it, then a mux
+# with a SIB on its TDO side at the top level, inside a SIB, and inside another mux's arm.
+_SHAPES = {
+    "mux_at_tdo_end": ((_read_mux("mux_a"),), {"mux_a": 1}, 3 + 2),
+    "sib_after_mux": (
+        (_read_mux("mux_a"), _sib_after()), {"mux_a": 1, "sib_after": 1}, 3 + 2 + 3 + 1,
+    ),
+    "mux_then_sib_inside_sib": (
+        (SibNode("sib_outer", None, nested=(_read_mux("mux_a"), _sib_after())),),
+        {"mux_a": 1, "sib_after": 1},
+        3 + 2 + 3 + 1 + 1,
+    ),
+    "mux_then_sib_inside_mux_arm": (
+        (
+            ScanMuxNode(
+                "mux_outer", select_width=2,
+                arms=(
+                    ScanArm(values=(1,), nested=(_read_mux("mux_inner"), _sib_after())),
+                    ScanArm(values=(2,), instrument=_instrument("side", 1)),
+                ),
+            ),
+        ),
+        {"mux_inner": 1, "sib_after": 1},
+        3 + 2 + 3 + 1 + 2,
+    ),
+}
+
+
+def _opened_register(chain: tuple, target: dict) -> tuple[SibNetworkRegister, int]:
+    """A reset register driven, round by round as PDLInterpreter.iApply drives it, until
+    ``target`` (and every ancestor it needs) is open; returns it with its live length."""
+    graph = PhysicalGraph(chain=chain)
+    reg = SibNetworkRegister(graph)
+    reg.reset()
+    prior: dict = {}
+    for open_after in stage_open_sequence(graph, target):
+        _shift_round(reg, compose_bits(graph, prior, open_after))
+        prior = open_after
+    length = layout_bit_length(graph, prior)
+    assert len(reg._live_layout()) == length
+    return reg, length
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_the_live_chain_is_a_delay_line_of_its_layout_length(shape):
+    """Whatever is selected, the network is a plain shift register of its live layout's
+    length L: of 2L bits shifted in one scan, the second L come out as the first L went in."""
+    chain, target, expected_length = _SHAPES[shape]
+    reg, length = _opened_register(chain, target)
+    assert length == expected_length
+    rng = random.Random(length)
+    first = [rng.randint(0, 1) for _ in range(length)]
+    second = [rng.randint(0, 1) for _ in range(length)]
+
+    reg.capture()
+    for bit in first:
+        reg.shift(bit)
+    assert [reg.shift(bit) for bit in second] == first
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(1, [1, 0] + [0, 1, 1]), (2, [0, 1] + [1, 0])],
+    ids=["arm1", "arm2"],
+)
+def test_a_selected_mux_shifts_out_its_select_register_then_its_arm(value, expected):
+    """After Capture-DR the select register holds the selected value, and TDO shows it first,
+    bit 0 first (the register shifts toward bit 0, like the IR), then the arm's capture, its
+    last bit first (arm1 captures 0b011, arm2 0b10). Asymmetric values, so a reversed order
+    in either part shows."""
+    reg, length = _opened_register((_read_mux("mux_a"),), {"mux_a": value})
+    assert length == len(expected)
+    reg.capture()
+    assert [reg.shift(0) for _ in range(length)] == expected

@@ -1,24 +1,22 @@
-"""RTL spike (mux-arm WRITE-readback bug fix plan, Phase 0): does a WRITE instrument's own
-committed value correctly propagate to TDO when read back through a matched ScanMuxNode arm --
-on real RTL, not just reasoned about. Mirrors test_sib_insert_scan_mux_cross_sim.py's own real
+"""What TDO shows, cycle by cycle, when a WRITE instrument's committed value is read back
+through a selected ScanMuxNode arm, on real RTL. Mirrors test_sib_insert_scan_mux_cross_sim.py's
 `sib_insert.py`-driven fixture pattern (not test_scan_mux_cell_cross_sim.py's standalone-
-primitive style) specifically because `sib_insert.py`'s own wiring, `PDLInterpreter.iApply`'s
-own real op emission, and `sib_layout.compose_bits`/`layout_bit_length` are ALL already
-confirmed correct (see this plan's own Context) -- this spike's only open question is what the
-*observed* per-cycle `so`/TDO sequence actually is for a matched-arm round, so reusing the
-already-proven emission pipeline to build real stimulus is lower-risk than hand-deriving a
-parallel one.
+primitive style), so the stimulus comes from `PDLInterpreter.iApply`'s real op emission.
 
-Uses `tests/fixtures/wide_signal.v` (a multi-bit sibling of `real_signal.v`, kept separate --
+Uses `tests/fixtures/wide_signal.v` (a multi-bit sibling of `real_signal.v`, kept separate:
 see its own module docstring for why) so a committed value's own bit pattern is actually
 distinguishable from a single stuck bit, which the existing 1-bit `real_signal.v`-based tests
 structurally cannot demonstrate (their `check_reads()` results agree on `passed=True`/`False`
 for a *masked* comparison, but never establish *which* raw cycle each bit should land on).
 
-Deliberately asserts against the **raw per-cycle TDO trace directly**, never through
-`pdl_verify.check_reads()`/`PDLInterpreter._target_layout` -- both are exactly what this bug is
-in, so validating this spike's own hypothesis through them would risk it silently confirming
-itself against the same mistake it exists to catch.
+A read scan through a selected arm shows the mux's select register first, bit 0 first (it
+shifts toward bit 0, like the IR), then the arm's content, last bit first: the order the
+emitted ICL and `sib_layout` give. Up to 0.0.7 the RTL's `so` passed the arm's scan-out around
+the select register, so the content came first. These tests then wrote 0b101 and checked only
+the first three cycles, which read 1, 0, 1 under either RTL; they now write 0b011, which reads
+differently in either bit order, and check every cycle. They assert against the raw per-cycle
+TDO trace, never through `pdl_verify.check_reads()`/`PDLInterpreter._target_layout`, so the
+expectation doesn't come from the code that builds PDL read expectations.
 """
 
 from __future__ import annotations
@@ -131,23 +129,20 @@ def _run_rtl_raw(fixtures_dir, yosys_command, iverilog_command, vvp_command, net
     return tdo_by_cycle[len(_RESET_LEAD_IN):]
 
 
-def test_write_then_reread_same_arm_content_lands_in_the_first_width_cycles_msb_first(
+def test_write_then_reread_same_arm_shows_the_select_register_then_the_content(
     fixtures_dir, yosys_command, iverilog_command, vvp_command
 ):
-    """The exact failing scenario, on real RTL, decoded by hand rather than through
-    check_reads(): write 0b101 to arm0 (already open cold-start), then re-target arm0 with no
-    intervening different target (the second iApply's own phase-1 is zero rounds -- a landed,
-    unrelated optimization). Working hypothesis under test (see plan Context): the arm's own
-    content becomes observable in the chronological cycles BEFORE the mux's own select-field
-    bits (not after, as compose_bits' reused linear layout assumes), MSB-first."""
+    """Write 0b011 to arm0 (opened from a cold start), then re-target arm0 with no intervening
+    different target, so the second iApply is its phase 2 alone (no phase-1 round), and decode
+    that scan by hand rather than through check_reads()."""
     netlist, graph, root = _build_and_insert(fixtures_dir, yosys_command)
     pdl = PDLInterpreter(graph, root)
     pdl.iTarget("arm0")
-    pdl.iWrite(0b101)
+    pdl.iWrite(0b011)
     first_ops = pdl.iApply()
 
     pdl.iTarget("arm0")  # SAME arm again, no intervening different target
-    pdl.iRead(0b101)
+    pdl.iRead(0b011)
     second_ops = pdl.iApply()
 
     ir_ops = _select_ijtag_access_ops() + first_ops + second_ops
@@ -163,30 +158,21 @@ def test_write_then_reread_same_arm_content_lands_in_the_first_width_cycles_msb_
     assert second_apply_bits == 3 + 2  # arm0 width + mux select_width, confirmed length
     raw = tdo_by_cycle[second_apply_start : second_apply_start + second_apply_bits]
 
-    # Hypothesis: the first `width` (3) chronological cycles carry arm0's own content,
-    # MSB-first (bit 2, then bit 1, then bit 0); the remaining select_width (2) cycles carry
-    # whatever the mux's own internal register happens to hold (not asserted here -- that's a
-    # separate, already-proven-correct property, see test_scan_mux_cell_cross_sim.py).
-    content_cycles = raw[:3]
-    assert content_cycles == [1, 0, 1], (
-        f"expected arm0's own committed 0b101 MSB-first in the first 3 cycles, got {raw!r} "
-        f"(full second-apply raw trace)"
-    )
+    # mux_a's select register at 1 (bit 0, then bit 1), then arm0's 0b011, bit 2 first.
+    assert raw == [1, 0] + [0, 1, 1], f"second apply's raw trace: {raw!r}"
 
 
-def test_write_then_switch_arms_then_switch_back_content_lands_in_first_width_cycles(
+def test_write_then_switch_arms_then_switch_back_shows_the_select_register_then_the_content(
     fixtures_dir, yosys_command, iverilog_command, vvp_command
 ):
-    """The other half of the hypothesis: does it hold when the round SWITCHES arms (not just
-    re-targets the same one)? Write arm0=0b101, switch directly to arm1 (write 0b11), switch
-    directly back to arm0 and read -- confirms the abandoned-arm's own width still counts
-    toward the round length (already established, test_scan_mux_cell_cross_sim.py) AND that
-    the newly-matched arm's content (arm1's 0b11, then arm0's 0b101 again) lands the same
-    first-width-cycles-MSB-first way, not just for a same-arm re-read."""
+    """The same read after the mux SWITCHES arms rather than re-targeting the same one: write
+    arm0=0b011, switch directly to arm1 (write 0b11), switch directly back to arm0 and read.
+    The switch-back round still carries the abandoned arm's own width (already established,
+    test_scan_mux_cell_cross_sim.py), and arm0's value survives the round trip."""
     netlist, graph, root = _build_and_insert(fixtures_dir, yosys_command)
     pdl = PDLInterpreter(graph, root)
     pdl.iTarget("arm0")
-    pdl.iWrite(0b101)
+    pdl.iWrite(0b011)
     first_ops = pdl.iApply()
 
     pdl.iTarget("arm1")
@@ -194,7 +180,7 @@ def test_write_then_switch_arms_then_switch_back_content_lands_in_first_width_cy
     second_ops = pdl.iApply()  # arm0 -> arm1 directly
 
     pdl.iTarget("arm0")
-    pdl.iRead(0b101)
+    pdl.iRead(0b011)
     third_ops = pdl.iApply()  # arm1 -> arm0 directly, read back arm0's still-committed value
 
     ir_ops = _select_ijtag_access_ops() + first_ops + second_ops + third_ops
@@ -207,12 +193,14 @@ def test_write_then_switch_arms_then_switch_back_content_lands_in_first_width_cy
     # third_ops(phase1=1,phase2=1) = 7 shift ops total (every apply here is a top-level mux
     # switch/re-target, so phase1 is always exactly 1 round -- confirmed by this count itself).
     assert len(ranges) == 7
+    switch_back_start, switch_back_bits = ranges[-2]
+    assert switch_back_bits == 2 + 2  # arm1's own width (still matched) + select_width
+    raw = tdo_by_cycle[switch_back_start : switch_back_start + switch_back_bits]
+    # The switch-back round captures mux_a at 2 (bit 0, then bit 1) and arm1's 0b11.
+    assert raw == [0, 1] + [1, 1], f"third apply's phase-1 raw trace: {raw!r}"
+
     third_apply_phase2_start, third_apply_phase2_bits = ranges[-1]
     assert third_apply_phase2_bits == 3 + 2  # arm0's own width (matched arm) + select_width
     raw = tdo_by_cycle[third_apply_phase2_start : third_apply_phase2_start + third_apply_phase2_bits]
-
-    content_cycles = raw[:3]
-    assert content_cycles == [1, 0, 1], (
-        f"expected arm0's own still-committed 0b101 MSB-first in the first 3 cycles after "
-        f"switching away and back, got {raw!r}"
-    )
+    # mux_a's select register back at 1, then arm0's still-committed 0b011, bit 2 first.
+    assert raw == [1, 0] + [0, 1, 1], f"third apply's phase-2 raw trace: {raw!r}"

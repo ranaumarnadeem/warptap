@@ -285,6 +285,28 @@ def test_with_extest_sample_preload_shows_the_network_tail_without_moving_it():
     assert bits == [1] * (3 + MARGIN)
 
 
+def test_with_extest_sample_preload_shows_the_select_register_of_a_mux_at_the_tail():
+    """A ScanMux at the network's tail, with stub arms: the last probe leaves it on value 3,
+    so bit 0 of its select register, 1, is on TDO for the whole scan (arm b's last bit, 0, is
+    not); the mux isn't selected, so it doesn't shift."""
+    mux = ScanMuxNode(
+        "mux_a", select_width=2,
+        arms=(
+            ScanArm(values=(2,), instrument=InstrumentNode("a", 1, 1)),
+            ScanArm(values=(3,), instrument=InstrumentNode("b", 2, 0b01)),
+        ),
+    )
+    graph = PhysicalGraph(chain=(mux,))
+    root = ModuleInstance("top", children=(ModuleInstance("a"), ModuleInstance("b")))
+    program = build_integrity_program(graph, root, tap=_EXTEST, margin=MARGIN)
+
+    probes = [t.name for t in program.tests if t.name.startswith("open_")]
+    assert probes[-1] == "open_mux_a_3"
+    scan = [c for c in program.cycles if c.test == "sample_preload" and c.shift][4:]
+    assert all(c.care for c in scan)
+    assert [c.tdo for c in scan] == [1] * (1 + MARGIN)
+
+
 def test_network_hold_pauses_the_whole_open_network():
     """Captured content, then P, then ~P, one full network length each. (write_readback
     builds after it only because its reads, checked against the model, find every SIB
