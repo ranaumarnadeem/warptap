@@ -2,7 +2,8 @@
 model; this is where it meets tap_core.v and the SIB/mux/instrument cells).
 
 Positive: the program for a network passes on that network's RTL -- flat with a live READ
-instrument (real_signal.v's status_out, masked), nested, and a ScanMux -- with EXTEST or with
+instrument (real_signal.v's status_out, masked), nested, a ScanMux with that instrument in an
+arm, and a ScanMux with stub arms, whose every bit is compared -- with EXTEST or with
 IJTAG_ACCESS selecting it. Negative: a program built for a different network (wrong width,
 swapped order, a missing SIB) or a different TAP (IDCODE value, IR width, the other network
 instruction) fails, naming the first test that sees the difference.
@@ -69,6 +70,21 @@ def _mux_graph() -> tuple[PhysicalGraph, ModuleInstance]:
     return PhysicalGraph(chain=(mux,)), root
 
 
+def _mux_stub_graph() -> tuple[PhysicalGraph, ModuleInstance]:
+    """A ScanMux whose arms are stubs: nothing is live, so every bit the program shifts out is
+    compared, the network's tail under SAMPLE/PRELOAD included (the last probe leaves the mux
+    on value 3)."""
+    mux = ScanMuxNode(
+        "mux_a", select_width=2,
+        arms=(
+            ScanArm(values=(2,), instrument=InstrumentNode("a", 1, 1)),
+            ScanArm(values=(3,), instrument=InstrumentNode("b", 2, 0b01)),
+        ),
+    )
+    root = ModuleInstance("real_signal", children=(ModuleInstance("a"), ModuleInstance("b")))
+    return PhysicalGraph(chain=(mux,)), root
+
+
 def _inserted(
     fixtures_dir, yosys_command, design: str, graph: PhysicalGraph, **options
 ) -> str:
@@ -105,18 +121,26 @@ def _observed_tdo(
 
 
 @pytest.mark.parametrize("ijtag_access_opcode", [None, OPCODE_IJTAG_ACCESS], ids=["extest", "ijtag"])
-@pytest.mark.parametrize("network", ["flat", "nested", "mux"])
+@pytest.mark.parametrize("network", ["flat", "nested", "mux", "mux_stub"])
 def test_the_program_passes_on_its_own_network(
-    network, ijtag_access_opcode, fixtures_dir, yosys_command, iverilog_command, vvp_command
+    network, ijtag_access_opcode, request,
+    fixtures_dir, yosys_command, iverilog_command, vvp_command,
 ):
+    if network == "mux_stub" and ijtag_access_opcode is None:
+        request.applymarker(pytest.mark.xfail(
+            strict=True,
+            reason="scan_mux_cell's so bypasses its select register while an arm is selected",
+        ))
     if network == "flat":
         graph, root = build_sib_plan([_CTRL, _STATUS], top_name="real_signal")
     elif network == "nested":
         graph, root = build_sib_plan(
             [HierarchySpec("bank", children=[_CTRL]), _STATUS], top_name="real_signal"
         )
-    else:
+    elif network == "mux":
         graph, root = _mux_graph()
+    else:
+        graph, root = _mux_stub_graph()
     tap = TapConfig(ijtag_access_opcode=ijtag_access_opcode)
     program = build_integrity_program(graph, root, tap=tap)
     verilog = _inserted(
@@ -131,8 +155,12 @@ def test_the_program_passes_on_its_own_network(
 
     assert result.passed, result.failures
     assert result.compared > 200
-    # Not vacuous: status_read is live, so some of its bits were don't-care.
-    assert any(c.shift and not c.care for c in program.cycles)
+    if network == "mux_stub":
+        # Nothing is live: every bit shifted out was compared.
+        assert all(c.care for c in program.cycles if c.shift)
+    else:
+        # Not vacuous: status_read is live, so some of its bits were don't-care.
+        assert any(c.shift and not c.care for c in program.cycles)
 
 
 _A = InstrumentSpec("a", width=1, capture_value=1)
