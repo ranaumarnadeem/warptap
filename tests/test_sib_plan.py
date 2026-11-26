@@ -5,7 +5,14 @@ from __future__ import annotations
 
 import pytest
 
-from warptap.icl_model import ICLModelError
+from warptap.icl_model import (
+    Alias,
+    ICLModelError,
+    InstrumentDirection,
+    InstrumentNode,
+    SibNode,
+    SignalBinding,
+)
 from warptap.sib_plan import HierarchySpec, InstrumentSpec, build_sib_plan
 
 
@@ -134,6 +141,118 @@ def test_duplicate_name_within_the_same_level_raises_value_error():
                 HierarchySpec("bank_a", children=[InstrumentSpec("x", width=1, capture_value=0)]),
                 HierarchySpec("dup", children=[InstrumentSpec("y", width=1, capture_value=0)]),
                 InstrumentSpec("dup", width=1, capture_value=0),
+            ]
+        )
+
+
+def test_always_on_spec_at_top_level_is_a_bare_instrument_slot():
+    graph, root = build_sib_plan(
+        [
+            InstrumentSpec("aon", width=3, capture_value=5, always_on=True),
+            InstrumentSpec("gated", width=1, capture_value=0),
+            InstrumentSpec("tail", width=2, capture_value=1, always_on=True),
+        ]
+    )
+    assert graph.chain[0] == InstrumentNode(name="aon", width=3, capture_value=5)
+    assert graph.chain[1].sib_name == "sib_gated"
+    assert graph.chain[2] == InstrumentNode(name="tail", width=2, capture_value=1)
+    assert [c.name for c in root.children] == ["aon", "gated", "tail"]
+
+
+def test_always_on_spec_carries_every_instrument_field():
+    spec = InstrumentSpec(
+        "ctrl", width=2, capture_value=0, direction=InstrumentDirection.WRITE,
+        signal_bits=(SignalBinding("en", 0), SignalBinding("en", 1)),
+        aliases=(Alias("low", 0, 0),), always_on=True,
+    )
+    graph, _root = build_sib_plan([spec])
+    assert graph.chain == (
+        InstrumentNode(
+            name="ctrl", width=2, capture_value=0, direction=InstrumentDirection.WRITE,
+            signal_bits=spec.signal_bits, aliases=spec.aliases,
+        ),
+    )
+    graph, _root = build_sib_plan(
+        [InstrumentSpec("status", width=1, capture_value=0, capture_sync=True, always_on=True)]
+    )
+    (sync,) = graph.chain
+    assert isinstance(sync, InstrumentNode) and sync.capture_sync
+
+
+def test_always_on_specs_in_series_and_beside_sibs_inside_a_hierarchy():
+    graph, root = build_sib_plan(
+        [
+            HierarchySpec(
+                "bank",
+                children=[
+                    InstrumentSpec("first", width=2, capture_value=0, always_on=True),
+                    InstrumentSpec("second", width=3, capture_value=0, always_on=True),
+                    InstrumentSpec("gated", width=1, capture_value=0),
+                ],
+            ),
+        ]
+    )
+    (bank,) = graph.chain
+    assert (bank.sib_name, bank.instrument) == ("sib_bank", None)
+    first, second, gated = bank.nested
+    assert (first.name, second.name) == ("first", "second")
+    assert isinstance(first, InstrumentNode) and isinstance(second, InstrumentNode)
+    assert gated == SibNode("sib_gated", InstrumentNode(name="gated", width=1, capture_value=0))
+    assert [c.name for c in root.children] == ["first", "second", "gated"]
+
+
+def test_a_hierarchy_whose_only_child_is_always_on_is_a_leaf_sib():
+    """The same network as a nested chain of that one register, in the form
+    validate_physical_graph accepts and the ICL importer produces. A second child turns the
+    SIB's content into a nested chain."""
+    graph, root = build_sib_plan(
+        [HierarchySpec("wrap", children=[InstrumentSpec("reg", width=4, capture_value=0, always_on=True)])]
+    )
+    assert graph.chain == (
+        SibNode("sib_wrap", instrument=InstrumentNode(name="reg", width=4, capture_value=0)),
+    )
+    assert [c.name for c in root.children] == ["reg"]
+
+    graph, _root = build_sib_plan(
+        [
+            HierarchySpec(
+                "wrap",
+                children=[
+                    InstrumentSpec("reg", width=4, capture_value=0, always_on=True),
+                    InstrumentSpec("reg2", width=1, capture_value=0, always_on=True),
+                ],
+            )
+        ]
+    )
+    (wrap,) = graph.chain
+    assert wrap.instrument is None
+    assert [ins.name for ins in wrap.nested] == ["reg", "reg2"]
+
+
+def test_duplicate_always_on_name_within_the_same_level_raises_value_error():
+    with pytest.raises(ValueError, match="dup"):
+        build_sib_plan(
+            [
+                InstrumentSpec("dup", width=1, capture_value=0, always_on=True),
+                InstrumentSpec("dup", width=1, capture_value=0),
+            ]
+        )
+
+
+def test_duplicate_always_on_name_across_levels_raises_icl_model_error():
+    """No SIB name repeats here (an always-on instrument has none), so only the instrument
+    name check sees it."""
+    with pytest.raises(ICLModelError, match="shared"):
+        build_sib_plan(
+            [
+                InstrumentSpec("shared", width=1, capture_value=0, always_on=True),
+                HierarchySpec(
+                    "bank",
+                    children=[
+                        InstrumentSpec("shared", width=1, capture_value=0),
+                        InstrumentSpec("other", width=1, capture_value=0),
+                    ],
+                ),
             ]
         )
 
