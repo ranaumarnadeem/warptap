@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from warptap.icl_model import Alias, InstrumentNode, PhysicalGraph, SibNode
+from warptap.icl_model import Alias, InstrumentNode, PhysicalGraph, ScanArm, ScanMuxNode, SibNode
 from warptap.pdl_emit import PdlEmitError, to_pdl
 from warptap.pdl_history import (
     PdlApplyStmt,
@@ -17,6 +17,8 @@ from warptap.pdl_history import (
     PdlTargetStmt,
     PdlWriteStmt,
 )
+from warptap.pdl_interpreter import PDLInterpreter
+from warptap.sib_plan import HierarchySpec, InstrumentSpec, build_sib_plan
 
 
 def _graph(*instruments):
@@ -133,3 +135,56 @@ def test_field_naming_neither_instrument_nor_alias_raises_named_error():
     graph = _graph(InstrumentNode(name="status_reg", width=8, capture_value=0))
     with pytest.raises(PdlEmitError, match="ghost"):
         to_pdl([PdlWriteStmt("ghost", 1)], graph)
+
+
+# --- instruments below the top level ---------------------------------------------------------
+
+
+def _nested_graph() -> PhysicalGraph:
+    deep = InstrumentNode(name="deep", width=12, capture_value=0, aliases=(Alias("low", 0, 3),))
+    return PhysicalGraph(chain=(
+        SibNode("sib_top", InstrumentNode(name="top", width=1, capture_value=0)),
+        SibNode("sib_bank", None, nested=(
+            SibNode("sib_inner", None, nested=(SibNode("sib_deep", deep),)),
+        )),
+    ))
+
+
+def _mux_graph() -> PhysicalGraph:
+    mux = ScanMuxNode("mux_a", select_width=2, arms=(
+        ScanArm(values=(1,), instrument=InstrumentNode(name="arm_leaf", width=8, capture_value=0)),
+        ScanArm(values=(2,), nested=(
+            SibNode("sib_arm", InstrumentNode(
+                name="arm_deep", width=5, capture_value=0, aliases=(Alias("flag", 4, 4),)
+            )),
+        )),
+    ))
+    return PhysicalGraph(chain=(mux,))
+
+
+def test_field_widths_resolve_for_instruments_behind_hierarchy_sibs():
+    """Used to search top-level SIBs only, so an instrument behind a hierarchy SIB raised
+    PdlEmitError."""
+    graph = _nested_graph()
+    assert to_pdl([PdlWriteStmt("deep", 0x5)], graph) == "iWrite deep 0x005;\n"
+    assert to_pdl([PdlReadStmt("low", 0x5)], graph) == "iRead low 0x5;\n"
+
+
+def test_field_widths_resolve_for_instruments_in_scan_mux_arms():
+    """Used to read .instrument off every top-level slot, so any ScanMuxNode raised
+    AttributeError."""
+    graph = _mux_graph()
+    assert to_pdl([PdlWriteStmt("arm_leaf", 0xA5)], graph) == "iWrite arm_leaf 0xA5;\n"
+    assert to_pdl([PdlReadStmt("arm_deep", 0x3)], graph) == "iRead arm_deep 0x03;\n"
+    assert to_pdl([PdlReadStmt("flag", 1)], graph) == "iRead flag 0x1;\n"
+
+
+def test_interpreter_history_of_a_nested_network_renders():
+    graph, root = build_sib_plan([
+        HierarchySpec("bank", children=[InstrumentSpec("deep", width=8, capture_value=0)]),
+    ])
+    pdl = PDLInterpreter(graph, root)
+    pdl.iTarget("deep")
+    pdl.iWrite(0x3C)
+    pdl.iApply()
+    assert to_pdl(pdl.history, graph) == "iTarget deep;\niWrite deep 0x3C;\niApply;\n"

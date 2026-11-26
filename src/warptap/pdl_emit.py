@@ -76,7 +76,7 @@ from __future__ import annotations
 from typing import List
 
 from warptap.errors import WarptapError
-from warptap.icl_model import PhysicalGraph
+from warptap.icl_model import PhysicalGraph, iter_instruments
 from warptap.pdl_history import (
     PdlApplyStmt,
     PdlReadStmt,
@@ -96,13 +96,14 @@ class PdlEmitError(WarptapError):
 def _instrument_width(graph: PhysicalGraph, field: str) -> int:
     """Hex-padding width for ``field``: the addressed :class:`~warptap.icl_model.Alias`'s own
     width (Stage 15) when ``field`` names one, else the whole instrument's width when
-    ``field`` names the instrument directly (Stage 5's original, still-supported case)."""
-    for node in graph.chain:
-        if node.instrument is None:
-            continue
-        if node.instrument.name == field:
-            return node.instrument.width
-        for alias in node.instrument.aliases:
+    ``field`` names the instrument directly (Stage 5's original, still-supported case). Every
+    instrument in ``graph`` is searched, at any depth, in
+    :func:`~warptap.icl_model.iter_instruments` order, each by its own name and then its
+    aliases."""
+    for instrument in iter_instruments(graph.chain):
+        if instrument.name == field:
+            return instrument.width
+        for alias in instrument.aliases:
             if alias.name == field:
                 return alias.high_bit - alias.low_bit + 1
     raise PdlEmitError(f"no instrument or alias named {field!r} in this network's graph")

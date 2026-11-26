@@ -9,8 +9,16 @@ from __future__ import annotations
 import pytest
 
 from warptap.faultflow_retarget import FaultflowRetargetError, retarget_faultflow_patterns
-from warptap.icl_model import InstrumentDirection, SignalBinding
-from warptap.sib_plan import InstrumentSpec, build_sib_plan
+from warptap.icl_model import (
+    InstrumentDirection,
+    InstrumentNode,
+    ModuleInstance,
+    PhysicalGraph,
+    ScanArm,
+    ScanMuxNode,
+    SignalBinding,
+)
+from warptap.sib_plan import HierarchySpec, InstrumentSpec, build_sib_plan
 from warptap.tap_ir import PulsePin, ShiftDR
 
 _SPECS = [
@@ -150,6 +158,74 @@ def test_load_only_pattern_gets_no_pulsepin():
         patterns, {0: "ctrl_write"}, graph, root, clock_port="sysclk", clock_pulse_count=1
     )
     assert not any(isinstance(op, PulsePin) for op in ops)
+
+
+def _payload_position_bits(op: ShiftDR) -> list:
+    from warptap.tap_ir import bits_from_int
+
+    return list(reversed(bits_from_int(op.tdi, op.bits)))
+
+
+_CTRL_BITS = (SignalBinding("bist_start", 0), SignalBinding("bist_start", 1), SignalBinding("bist_start", 2))
+
+
+def test_chain_width_resolves_for_an_instrument_behind_a_hierarchy_sib():
+    """The width lookup used to search top-level SIBs only, so a chain mapped to a nested
+    instrument raised FaultflowRetargetError. The 3-bit content is the last 3 of 5 padded
+    load bits."""
+    graph, root = build_sib_plan(
+        [
+            HierarchySpec(
+                "bank",
+                children=[
+                    InstrumentSpec(
+                        "ctrl_deep", width=3, capture_value=0,
+                        direction=InstrumentDirection.WRITE, signal_bits=_CTRL_BITS,
+                    ),
+                ],
+            ),
+            InstrumentSpec("status_top", width=2, capture_value=0),
+        ],
+        top_name="chip",
+    )
+    patterns = [
+        {"load_seqs": {"0": [True, True, False, True, True]}, "expected_unload": {}, "capture_pi_values": {}}
+    ]
+    ops = retarget_faultflow_patterns(
+        patterns, {0: "ctrl_deep"}, graph, root, clock_port="sysclk", clock_pulse_count=1
+    )
+    phase2 = [op for op in ops if isinstance(op, ShiftDR)][-1]
+    # sib_deep's 3 content bits sit nearest TDI once sib_bank and sib_ctrl_deep are open.
+    assert _payload_position_bits(phase2)[0:3] == [1, 1, 0]  # reversed([0, 1, 1])
+
+
+def test_chain_width_resolves_for_instruments_in_scan_mux_arms():
+    """The width lookup used to read .instrument off every top-level slot, so any graph with
+    a ScanMuxNode raised AttributeError."""
+    ctrl = InstrumentNode(
+        name="ctrl", width=3, capture_value=0,
+        direction=InstrumentDirection.WRITE, signal_bits=_CTRL_BITS,
+    )
+    status = InstrumentNode(name="status", width=2, capture_value=0)
+    graph = PhysicalGraph(chain=(
+        ScanMuxNode("mux_a", select_width=2, arms=(
+            ScanArm(values=(1,), instrument=ctrl),
+            ScanArm(values=(2,), instrument=status),
+        )),
+    ))
+    root = ModuleInstance("chip", children=(ModuleInstance("ctrl"), ModuleInstance("status")))
+    chains = {0: "ctrl", 1: "status"}
+
+    load = [{"load_seqs": {"0": [False, False, True, True]}, "expected_unload": {}, "capture_pi_values": {}}]
+    ops = retarget_faultflow_patterns(load, chains, graph, root, clock_port="sysclk", clock_pulse_count=1)
+    phase2 = [op for op in ops if isinstance(op, ShiftDR)][-1]
+    assert phase2.bits == 3 + 2  # arm 1's content, then the 2-bit select field
+    assert _payload_position_bits(phase2)[0:3] == [1, 1, 0]  # reversed([0, 1, 1])
+
+    unload = [{"load_seqs": {}, "expected_unload": {"1": [True, False, False, False]}, "capture_pi_values": {}}]
+    ops = retarget_faultflow_patterns(unload, chains, graph, root, clock_port="sysclk", clock_pulse_count=1)
+    read = [op for op in ops if isinstance(op, ShiftDR)][-1]
+    assert bin(read.mask).count("1") == 2  # status's own 2 bits, the padding stripped
 
 
 def test_multiple_patterns_each_get_their_own_pulsepin():
