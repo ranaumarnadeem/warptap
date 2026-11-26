@@ -5,7 +5,8 @@ slot's ``SI``, each slot's ``SO`` into the next one's, the last one's into ``tdo
 top module has no TAP ports, the top-level slots' ``SI`` are unbound, and the AccessLink's
 ``ScanInterface`` list makes those connections, first-listed nearest TDI. These tests check that
 the list follows the explicit chain's order and that nothing else differs: the module types are
-the same text, and each instance statement is the same apart from a top-level slot's ``SI``.
+the same text, and each instance statement is the same apart from a top-level slot's ``SI``. A
+top-level always-on instrument's statement then has an empty body, and the list names it bare.
 """
 
 from __future__ import annotations
@@ -13,12 +14,13 @@ from __future__ import annotations
 import re
 
 import pytest
+from test_icl_emit_always_on import CASES as ALWAYS_ON_CASES
 from test_icl_emit_golden import CASES
 
-from warptap.icl_emit import to_icl
+from warptap.icl_emit import INSTRUMENT_MODULE_PREFIX, to_icl
 from warptap.sib_plan import InstrumentSpec, build_sib_plan
 
-_INSTANCE = re.compile(r"^    Instance (\w+) Of \w+ \{ (.*) \}$", re.MULTILINE)
+_INSTANCE = re.compile(r"^    Instance (\w+) Of \w+ \{ (?:(.*) )?\}$", re.MULTILINE)
 _SCAN_IN = re.compile(r"InputPort SI = ([\w.]+); ?")
 _LIST = re.compile(r"\{ ScanInterface \{\n(.*?)\n        \} \}", re.DOTALL)
 
@@ -28,7 +30,11 @@ def _long_flat_case():
     return build_sib_plan(specs, top_name="chip_long")
 
 
-_SHAPES = {**CASES, "long_flat": _long_flat_case}
+_SHAPES = {
+    **CASES,
+    **{f"always_on_{name}": build for name, build in ALWAYS_ON_CASES.items()},
+    "long_flat": _long_flat_case,
+}
 
 
 def _split(text: str, top: str) -> tuple[str, str]:
@@ -55,8 +61,15 @@ def _explicit_order(top_module: str) -> list[str]:
 
 
 def _listed(text: str) -> list[str]:
+    """The listed instances, TDI side first. A SIB or a mux is listed by its ``client``
+    interface, an always-on instrument by its bare instance name."""
     (block,) = _LIST.findall(text)
-    return [line.strip().removesuffix(".client;") for line in block.splitlines()]
+    names = []
+    for line in block.splitlines():
+        name, _, interface = line.strip().removesuffix(";").partition(".")
+        assert interface == ("" if name.startswith(INSTRUMENT_MODULE_PREFIX) else "client"), line
+        names.append(name)
+    return names
 
 
 @pytest.mark.parametrize("shape", sorted(_SHAPES))
