@@ -285,11 +285,6 @@ def test_with_extest_sample_preload_shows_the_network_tail_without_moving_it():
     assert bits == [1] * (3 + MARGIN)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="sib_model mirrors scan_mux_cell's so bypassing its select register while an arm "
-    "is selected",
-)
 def test_with_extest_sample_preload_shows_the_select_register_of_a_mux_at_the_tail():
     """A ScanMux at the network's tail, with stub arms: the last probe leaves it on value 3,
     so bit 0 of its select register, 1, is on TDO for the whole scan (arm b's last bit, 0, is

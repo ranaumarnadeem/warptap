@@ -33,12 +33,6 @@ from warptap.tap_model import OPCODE_IJTAG_ACCESS, Instruction, TapModel
 
 IR_WIDTH = 4
 
-_PASSTHROUGH = pytest.mark.xfail(
-    strict=True,
-    reason="sib_model mirrors scan_mux_cell's so bypassing its select register while an arm "
-    "is selected",
-)
-
 
 def _select_ijtag_access_ops() -> list:
     """Load IJTAG_ACCESS, the instruction that selects the network of a TAP inserted with the
@@ -239,7 +233,6 @@ def _slot(slots: list, name: str):
     return None
 
 
-@_PASSTHROUGH
 @pytest.mark.parametrize("shape", ["top_level", "inside_sib", "inside_mux_arm"])
 def test_a_sib_after_a_selected_mux_opens_and_reads(shape):
     """The second iApply's first scan deselects mux_a and opens sib_after, whose bit it reaches
@@ -260,7 +253,6 @@ def test_a_sib_after_a_selected_mux_opens_and_reads(shape):
     assert _slot(reg._slots, "sib_after").sib_po == 1
 
 
-@_PASSTHROUGH
 def test_an_arm_reads_back_through_the_select_register_with_a_sib_after_the_mux():
     """Reading arm1 back: sib_after's bit, closed, is the scan's first TDO bit, mux_a's select
     register the next two, and arm1's content the last three."""

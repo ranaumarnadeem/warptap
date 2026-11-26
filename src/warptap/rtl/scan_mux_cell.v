@@ -133,6 +133,6 @@ module scan_mux_cell #(
         end
     endgenerate
 
-    assign so = matched_old_c ? relay_so_c : shift_ff[0];
+    assign so = shift_ff[0];
     assign nested_si = si;
 endmodule

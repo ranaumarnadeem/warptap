@@ -48,12 +48,6 @@ from warptap.sib_layout import compose_bits, layout_bit_length
 from warptap.sib_model import SibNetworkRegister
 from warptap.sib_retarget import stage_open_sequence
 
-_PASSTHROUGH = pytest.mark.xfail(
-    strict=True,
-    reason="sib_model mirrors scan_mux_cell's so bypassing its select register while an arm "
-    "is selected",
-)
-
 
 def _instrument(
     name: str, width: int, *, capture_value: int = 0,
@@ -230,7 +224,6 @@ def _opened_register(chain: tuple, target: dict) -> tuple[SibNetworkRegister, in
     return reg, length
 
 
-@_PASSTHROUGH
 @pytest.mark.parametrize("shape", list(_SHAPES))
 def test_the_live_chain_is_a_delay_line_of_its_layout_length(shape):
     """Whatever is selected, the network is a plain shift register of its live layout's
@@ -248,7 +241,6 @@ def test_the_live_chain_is_a_delay_line_of_its_layout_length(shape):
     assert [reg.shift(bit) for bit in second] == first
 
 
-@_PASSTHROUGH
 @pytest.mark.parametrize(
     ("value", "expected"),
     [(1, [1, 0] + [0, 1, 1]), (2, [0, 1] + [1, 0])],

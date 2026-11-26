@@ -75,7 +75,7 @@ class _ScanMuxCellRef:
         matched = next((k for k in range(_ARMS) if self.po == _ARM_VALUES[k]), None)
         relay_so = arm_so[matched] if matched is not None else 0
 
-        so = relay_so if matched is not None else (self.shift_ff & 1)
+        so = self.shift_ff & 1
         arm_active = 0
         arm_select = 0
         if matched is not None and select:

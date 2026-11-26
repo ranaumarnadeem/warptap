@@ -123,14 +123,8 @@ def _observed_tdo(
 @pytest.mark.parametrize("ijtag_access_opcode", [None, OPCODE_IJTAG_ACCESS], ids=["extest", "ijtag"])
 @pytest.mark.parametrize("network", ["flat", "nested", "mux", "mux_stub"])
 def test_the_program_passes_on_its_own_network(
-    network, ijtag_access_opcode, request,
-    fixtures_dir, yosys_command, iverilog_command, vvp_command,
+    network, ijtag_access_opcode, fixtures_dir, yosys_command, iverilog_command, vvp_command
 ):
-    if network == "mux_stub" and ijtag_access_opcode is None:
-        request.applymarker(pytest.mark.xfail(
-            strict=True,
-            reason="scan_mux_cell's so bypasses its select register while an arm is selected",
-        ))
     if network == "flat":
         graph, root = build_sib_plan([_CTRL, _STATUS], top_name="real_signal")
     elif network == "nested":

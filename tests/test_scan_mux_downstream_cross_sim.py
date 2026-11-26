@@ -14,7 +14,6 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-import pytest
 from tdo_trace import tdo_bit
 
 from warptap.icl_model import (
@@ -45,11 +44,6 @@ IR_WIDTH = 4
 MARGIN = 8
 
 _RESET_LEAD_IN = [(0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 1, 1)]
-
-_PASSTHROUGH = pytest.mark.xfail(
-    strict=True,
-    reason="scan_mux_cell's so bypasses its select register while an arm is selected",
-)
 
 
 def _select_ijtag_access_ops() -> list:
@@ -147,7 +141,6 @@ def _rtl_tdo_trace(fixtures_dir, yosys_command, iverilog_command, vvp_command, n
     return tdo_by_cycle[len(_RESET_LEAD_IN):]
 
 
-@_PASSTHROUGH
 def test_a_sib_after_a_selected_mux_opens_and_reads_what_the_arm_drives(
     fixtures_dir, yosys_command, iverilog_command, vvp_command
 ):
@@ -179,7 +172,6 @@ def test_a_sib_after_a_selected_mux_opens_and_reads_what_the_arm_drives(
     assert reg._slots[1].sib_po == 1
 
 
-@_PASSTHROUGH
 def test_the_overshift_sentinel_returns_after_the_select_register(
     fixtures_dir, yosys_command, iverilog_command, vvp_command
 ):
