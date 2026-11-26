@@ -198,9 +198,9 @@ class ICLModelError(WarptapError):
     instrument (``instrument=`` says that), a ``sib_name``/``mux_name`` that repeats anywhere
     else in the tree, an instrument name that repeats anywhere in the tree (instrument names
     are their own namespace: an instrument may share a SIB's or a mux's name), or one of
-    :class:`ScanMuxNode`'s own additional invariants (at least 2
-    arms, a valid ``select_width``, every arm's value(s) in range and unique within that mux,
-    exactly one value per arm in v1). Every membership-based lookup used throughout
+    :class:`ScanMuxNode`'s own additional invariants (at least 2 arms, a valid
+    ``select_width``, every arm's value(s) in range and unique within that mux, exactly one
+    value per arm in v1). Every membership-based lookup used throughout
     retargeting/layout (``sib_retarget.py``, ``sib_layout.py``,
     ``PDLInterpreter._currently_open``) is a flat, unqualified name-keyed set with no
     path-qualification, so a duplicate name anywhere -- not just within one level -- would
