@@ -32,6 +32,10 @@ disagreed with this file's own (self-consistently wrong) expectations:**
 
 from __future__ import annotations
 
+import random
+
+import pytest
+
 from warptap.icl_model import (
     InstrumentDirection,
     InstrumentNode,
@@ -42,6 +46,13 @@ from warptap.icl_model import (
 )
 from warptap.sib_layout import compose_bits, layout_bit_length
 from warptap.sib_model import SibNetworkRegister
+from warptap.sib_retarget import stage_open_sequence
+
+_PASSTHROUGH = pytest.mark.xfail(
+    strict=True,
+    reason="sib_model mirrors scan_mux_cell's so bypassing its select register while an arm "
+    "is selected",
+)
 
 
 def _instrument(
@@ -160,3 +171,95 @@ def test_scan_mux_with_a_nested_arm_recurses_like_a_hierarchy_sib():
     assert inner_slot.sib_name == "sib_inner"
     assert inner_slot.sib_po == 1  # really opened, not just claimed
     assert inner_slot.inst_shift_ff == [0, 1]  # capture_value 0b10, LSB first
+
+
+def _read_mux(name: str) -> ScanMuxNode:
+    return ScanMuxNode(
+        name, select_width=2,
+        arms=(
+            ScanArm(values=(1,), instrument=_instrument(f"{name}_arm1", 3, capture_value=0b011)),
+            ScanArm(values=(2,), instrument=_instrument(f"{name}_arm2", 2, capture_value=0b10)),
+        ),
+    )
+
+
+def _sib_after() -> SibNode:
+    return SibNode("sib_after", _instrument("after", 3, capture_value=0b101))
+
+
+# (chain, what to open, the live length that leaves): a mux with nothing after it, then a mux
+# with a SIB on its TDO side at the top level, inside a SIB, and inside another mux's arm.
+_SHAPES = {
+    "mux_at_tdo_end": ((_read_mux("mux_a"),), {"mux_a": 1}, 3 + 2),
+    "sib_after_mux": (
+        (_read_mux("mux_a"), _sib_after()), {"mux_a": 1, "sib_after": 1}, 3 + 2 + 3 + 1,
+    ),
+    "mux_then_sib_inside_sib": (
+        (SibNode("sib_outer", None, nested=(_read_mux("mux_a"), _sib_after())),),
+        {"mux_a": 1, "sib_after": 1},
+        3 + 2 + 3 + 1 + 1,
+    ),
+    "mux_then_sib_inside_mux_arm": (
+        (
+            ScanMuxNode(
+                "mux_outer", select_width=2,
+                arms=(
+                    ScanArm(values=(1,), nested=(_read_mux("mux_inner"), _sib_after())),
+                    ScanArm(values=(2,), instrument=_instrument("side", 1)),
+                ),
+            ),
+        ),
+        {"mux_inner": 1, "sib_after": 1},
+        3 + 2 + 3 + 1 + 2,
+    ),
+}
+
+
+def _opened_register(chain: tuple, target: dict) -> tuple[SibNetworkRegister, int]:
+    """A reset register driven, round by round as PDLInterpreter.iApply drives it, until
+    ``target`` (and every ancestor it needs) is open; returns it with its live length."""
+    graph = PhysicalGraph(chain=chain)
+    reg = SibNetworkRegister(graph)
+    reg.reset()
+    prior: dict = {}
+    for open_after in stage_open_sequence(graph, target):
+        _shift_round(reg, compose_bits(graph, prior, open_after))
+        prior = open_after
+    length = layout_bit_length(graph, prior)
+    assert len(reg._live_layout()) == length
+    return reg, length
+
+
+@_PASSTHROUGH
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_the_live_chain_is_a_delay_line_of_its_layout_length(shape):
+    """Whatever is selected, the network is a plain shift register of its live layout's
+    length L: of 2L bits shifted in one scan, the second L come out as the first L went in."""
+    chain, target, expected_length = _SHAPES[shape]
+    reg, length = _opened_register(chain, target)
+    assert length == expected_length
+    rng = random.Random(length)
+    first = [rng.randint(0, 1) for _ in range(length)]
+    second = [rng.randint(0, 1) for _ in range(length)]
+
+    reg.capture()
+    for bit in first:
+        reg.shift(bit)
+    assert [reg.shift(bit) for bit in second] == first
+
+
+@_PASSTHROUGH
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(1, [1, 0] + [0, 1, 1]), (2, [0, 1] + [1, 0])],
+    ids=["arm1", "arm2"],
+)
+def test_a_selected_mux_shifts_out_its_select_register_then_its_arm(value, expected):
+    """After Capture-DR the select register holds the selected value, and TDO shows it first,
+    bit 0 first (the register shifts toward bit 0, like the IR), then the arm's capture, its
+    last bit first (arm1 captures 0b011, arm2 0b10). Asymmetric values, so a reversed order
+    in either part shows."""
+    reg, length = _opened_register((_read_mux("mux_a"),), {"mux_a": value})
+    assert length == len(expected)
+    reg.capture()
+    assert [reg.shift(0) for _ in range(length)] == expected
