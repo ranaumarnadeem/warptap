@@ -61,6 +61,13 @@ class Alias(NamedTuple):
 
 
 class InstrumentNode(NamedTuple):
+    """One instrument's scan register: ``width`` cells, bit 0 nearest TDI. It sits behind a
+    SIB (:attr:`SibNode.instrument`) or a mux arm (:attr:`ScanArm.instrument`), or directly in
+    a chain as an always-on slot. An always-on slot is in the scan path whenever its enclosing
+    segment is: the top-level chain while the network's instruction is selected, a SIB's
+    nested chain while that SIB is open, an arm's nested chain while that arm is selected. It
+    has no select bit of its own."""
+
     name: str
     width: int
     capture_value: int  # fixed deterministic stub, mirrors tap_model.IDCODE_VALUE's role
@@ -84,7 +91,12 @@ class SibNode(NamedTuple):
     ``nested`` widened to ``tuple["ChainSlot", ...]`` for the multi-arm ScanMux feature --
     annotation-only, no runtime behavior change (no mypy in this repo, and ``NamedTuple``
     fields aren't runtime-type-checked): every tree built before ``ScanMuxNode`` existed still
-    only ever puts ``SibNode``s here."""
+    only ever puts ``SibNode``s here.
+
+    A nested chain may hold always-on instruments (bare :class:`InstrumentNode` slots), beside
+    SIBs and muxes or several in series. A nested chain of exactly one always-on instrument is
+    rejected: ``instrument=`` describes the same network, and it is the form the ICL importer
+    produces."""
 
     sib_name: str
     instrument: Optional[InstrumentNode]
@@ -103,7 +115,9 @@ class ScanArm(NamedTuple):
     shape -- but v1 requires ``len(values) == 1`` everywhere an arm is actually consumed (this
     module's own :func:`validate_physical_graph`, plus RTL parameter derivation, insertion,
     retargeting, and ICL emit/import), so the *behavior* stays single-value-only until a later
-    feature deliberately relaxes that one check."""
+    feature deliberately relaxes that one check.
+
+    ``nested`` takes always-on instruments under the same rules as :attr:`SibNode.nested`."""
 
     values: tuple[int, ...]
     instrument: Optional[InstrumentNode] = None
@@ -129,17 +143,26 @@ class ScanMuxNode(NamedTuple):
     arms: tuple[ScanArm, ...]
 
 
-ChainSlot = Union[SibNode, ScanMuxNode]
+# One slot of a chain: a SIB, a mux, or an always-on instrument (see InstrumentNode).
+ChainSlot = Union[SibNode, ScanMuxNode, InstrumentNode]
 
 
-def slot_name(slot: "ChainSlot") -> str:
+def slot_name(slot: Union[SibNode, ScanMuxNode]) -> str:
     """The globally-unique name identifying one chain slot regardless of kind -- what every
     name-keyed consumer (this module's own :func:`validate_physical_graph`, ``sib_layout.py``,
     ``sib_retarget.py``, ``PDLInterpreter._currently_open``) uses as its lookup key, so a
     ``SibNode`` and a ``ScanMuxNode`` can share one flat namespace without every call site
-    needing its own ``isinstance`` check."""
+    needing its own ``isinstance`` check.
+
+    SIBs and muxes only. An always-on slot has no select state, so no open map ever names it;
+    its :attr:`InstrumentNode.name` belongs to the separate instrument namespace. Raises
+    ``TypeError`` for one."""
     if isinstance(slot, ScanMuxNode):
         return slot.mux_name
+    if isinstance(slot, InstrumentNode):
+        raise TypeError(
+            f"always-on instrument {slot.name!r} is not a SIB or mux and has no slot name"
+        )
     return slot.sib_name
 
 
@@ -171,7 +194,8 @@ class PhysicalGraph(NamedTuple):
 class ICLModelError(WarptapError):
     """Raised by :func:`validate_physical_graph` for a structurally invalid
     :class:`PhysicalGraph` -- a :class:`SibNode`/:class:`ScanArm` with both ``instrument`` and
-    ``nested`` populated, one with neither, a ``sib_name``/``mux_name`` that repeats anywhere
+    ``nested`` populated, one with neither, one whose nested chain is a single always-on
+    instrument (``instrument=`` says that), a ``sib_name``/``mux_name`` that repeats anywhere
     else in the tree, or one of :class:`ScanMuxNode`'s own additional invariants (at least 2
     arms, a valid ``select_width``, every arm's value(s) in range and unique within that mux,
     exactly one value per arm in v1). Every membership-based lookup used throughout
@@ -200,8 +224,16 @@ def validate_physical_graph(graph: PhysicalGraph) -> None:
                 f"{owner} has neither an instrument nor a nested network -- "
                 "it must gate exactly one of the two"
             )
+        if instrument is None and len(nested) == 1 and isinstance(nested[0], InstrumentNode):
+            raise ICLModelError(
+                f"{owner} gates a nested chain of one always-on instrument "
+                f"{nested[0].name!r}: give it as instrument= instead (the same network, in "
+                "the form the ICL importer produces)"
+            )
 
     def _walk_slot(slot: ChainSlot) -> None:
+        if isinstance(slot, InstrumentNode):  # always on: no slot name, nothing nested
+            return
         name = slot_name(slot)
         if name in seen:
             raise ICLModelError(

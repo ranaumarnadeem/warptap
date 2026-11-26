@@ -206,6 +206,58 @@ def test_slot_name_reads_the_right_field_for_each_kind():
     assert slot_name(sib) == "sib_a"
 
 
+def test_slot_name_refuses_an_always_on_instrument():
+    """Open maps are keyed by slot names; an always-on slot has no select state to key."""
+    with pytest.raises(TypeError, match="aon"):
+        slot_name(_instrument("aon"))
+
+
+# --- always-on instruments: a bare InstrumentNode as a chain slot ----------------------------
+
+
+def test_validate_physical_graph_accepts_always_on_slots_at_the_top_level():
+    graph = PhysicalGraph(chain=(_instrument("head"), SibNode("sib_a", _instrument("a")), _instrument("tail")))
+    validate_physical_graph(graph)  # must not raise
+    validate_physical_graph(PhysicalGraph(chain=(_instrument("only"),)))  # must not raise
+
+
+def test_validate_physical_graph_accepts_always_on_slots_in_a_sibs_nested_chain():
+    in_series = SibNode("sib_s", None, nested=(_instrument("s1"), _instrument("s2"), _instrument("s3")))
+    beside = SibNode("sib_b", None, nested=(SibNode("sib_x", _instrument("x")), _instrument("b1")))
+    validate_physical_graph(PhysicalGraph(chain=(in_series, beside)))  # must not raise
+
+
+def test_validate_physical_graph_accepts_always_on_slots_in_a_mux_arm():
+    mux = ScanMuxNode("mux_a", select_width=2, arms=(
+        ScanArm(values=(1,), nested=(_instrument("p1"), _instrument("p2"))),
+        ScanArm(values=(2,), nested=(_instrument("q1"), SibNode("sib_q", _instrument("q2")))),
+    ))
+    validate_physical_graph(PhysicalGraph(chain=(mux,)))  # must not raise
+
+
+def test_validate_physical_graph_still_checks_slots_beside_always_on_ones():
+    graph = PhysicalGraph(chain=(_instrument("aon"), SibNode("sib_empty", instrument=None)))
+    with pytest.raises(ICLModelError, match="sib_empty"):
+        validate_physical_graph(graph)
+
+
+def test_validate_physical_graph_rejects_a_sib_whose_nested_chain_is_one_always_on_instrument():
+    """The same network as SibNode("sib_w", instrument=...): only that canonical form is
+    accepted, so every consumer sees one shape for it."""
+    graph = PhysicalGraph(chain=(SibNode("sib_w", None, nested=(_instrument("reg"),)),))
+    with pytest.raises(ICLModelError, match=r"sib_w.*'reg'.*instrument="):
+        validate_physical_graph(graph)
+
+
+def test_validate_physical_graph_rejects_an_arm_whose_nested_chain_is_one_always_on_instrument():
+    mux = ScanMuxNode("mux_a", select_width=2, arms=(
+        ScanArm(values=(1,), nested=(_instrument("reg"),)),
+        _leaf_arm(2, "b"),
+    ))
+    with pytest.raises(ICLModelError, match=r"mux_a.*arm 0.*instrument="):
+        validate_physical_graph(PhysicalGraph(chain=(mux,)))
+
+
 def test_iter_instruments_walks_tdi_side_first_and_depth_first():
     """Per slot in chain order; a hierarchy SIB's nested chain before the next slot; a mux's
     arms in declaration order, each arm's nested chain before the next arm."""
