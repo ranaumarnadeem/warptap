@@ -22,9 +22,16 @@ than importing it from ``bsr_insert.py``.
 
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Mapping, Optional, Union
 
-from warptap.icl_model import ChainSlot, InstrumentNode, PhysicalGraph, ScanArm, ScanMuxNode
+from warptap.icl_model import (
+    ChainSlot,
+    InstrumentDirection,
+    InstrumentNode,
+    PhysicalGraph,
+    ScanArm,
+    ScanMuxNode,
+)
 
 
 def _normalize_open(open_set: Union[frozenset, dict]) -> dict:
@@ -127,6 +134,7 @@ def compose_bits(
     target_sib: str | None = None,
     target_instrument: str | None = None,
     payload_value: int = 0,
+    held: Optional[Mapping[str, int]] = None,
 ) -> list[int]:
     """TDI-nearest-first bit list (same convention as ``SibNetworkRegister._live_layout()``:
     per slot in ``graph.chain`` order, nearest TDI first) sized against ``open_now`` -- what's
@@ -177,9 +185,33 @@ def compose_bits(
     wiring order). ``target_sib`` names the target by the slot that gates it: a leaf SIB, or a
     mux whose matched arm is a leaf. ``target_instrument`` names it by instrument name, which
     also reaches an always-on instrument. At most one of the two may be given (``ValueError``
-    otherwise); a target whose content isn't live for ``open_now`` gets nothing. Every other
-    content bit is ``0`` (don't-care for a READ instrument: ``bc1_shift_only.v`` has no update
-    latch).
+    otherwise); a target whose content isn't live for ``open_now`` gets nothing. A non-target
+    WRITE instrument named in ``held`` gets its held value, LSB first like the payload, where
+    its cells commit on this round's Update-DR (below). Every other content bit is ``0``:
+    don't-care for a READ instrument (``bc1_shift_only.v`` has no update latch) and for a WRITE
+    instrument whose cells don't commit this round; a WRITE instrument whose cells do commit
+    and that ``held`` doesn't name commits that 0.
+
+    ``held`` maps an instrument name to the value that WRITE instrument last committed. A
+    WRITE instrument's cells commit on this round's Update-DR exactly where their own gate
+    stays live across the round (the RTL commit condition), and there they get the held value
+    back:
+
+    - an always-on instrument at the top level: always (its gate is the network's instruction
+      decode, so it commits on every Update-DR of a network scan);
+    - content whose immediate container is SIB S (S's own instrument, or an always-on
+      instrument in S's nested chain): S open now and S in ``open_after`` (``sib_cell.v``'s
+      ``nested_select``). An enclosing SIB's own state doesn't matter: the select it feeds S
+      is its state before the edge;
+    - content in arm k of mux M (the arm's own instrument, or an always-on instrument in its
+      nested chain): arm k matched now (it is live) and the value this round shifts into M's
+      select field (``open_after``'s value for M, 0 when absent) claimed by arm k too
+      (``scan_mux_cell.v``'s ``arm_select``).
+
+    Everywhere else the 0 fill stays: content whose gate opens, closes or switches arms this
+    round doesn't commit. Names that match no WRITE instrument are ignored. With ``held``
+    empty or absent, every content bit outside the target is ``0``, as before ``held``
+    existed.
     """
     if target_sib is not None and target_instrument is not None:
         raise ValueError(
@@ -188,41 +220,55 @@ def compose_bits(
         )
     open_now_map = _normalize_open(open_now)
     open_after_map = _normalize_open(open_after)
+    held_values = held or {}
 
-    def _content_bits(instrument, owner: str, gated_target: bool) -> list[int]:
+    def _content_bits(instrument, owner: str, gated_target: bool, commits: bool) -> list[int]:
+        """``commits``: the instrument's own gate stays live across this round."""
         _require_leaf_or_nested(owner, instrument, ())
         if gated_target or instrument.name == target_instrument:
-            return [(payload_value >> k) & 1 for k in range(instrument.width)]
-        return [0] * instrument.width
+            value = payload_value
+        elif (
+            commits
+            and instrument.direction is InstrumentDirection.WRITE
+            and instrument.name in held_values
+        ):
+            value = held_values[instrument.name]
+        else:
+            return [0] * instrument.width
+        return [(value >> k) & 1 for k in range(instrument.width)]
 
-    def _walk(chain: tuple[ChainSlot, ...]) -> list[int]:
+    def _walk(chain: tuple[ChainSlot, ...], commits: bool) -> list[int]:
+        """One live chain; ``commits``: its container's gate stays live across this round."""
         bits: list[int] = []
         for node in chain:
             if isinstance(node, InstrumentNode):
-                bits.extend(_content_bits(node, f"always-on instrument {node.name!r}", False))
+                owner = f"always-on instrument {node.name!r}"
+                bits.extend(_content_bits(node, owner, False, commits))
             elif isinstance(node, ScanMuxNode):
                 value = open_now_map.get(node.mux_name)
                 arm = _matching_arm(node, value) if value is not None else None
+                target = open_after_map.get(node.mux_name, 0)
                 if arm is not None:
+                    # What the select field holds at Update-DR: the bits shifted in below.
+                    arm_commits = (target & ((1 << node.select_width) - 1)) in arm.values
                     if arm.nested:
-                        bits.extend(_walk(arm.nested))
+                        bits.extend(_walk(arm.nested, arm_commits))
                     else:
                         owner = f"ScanMux {node.mux_name!r}'s matched arm (value {value})"
                         is_target = node.mux_name == target_sib
-                        bits.extend(_content_bits(arm.instrument, owner, is_target))
-                target = open_after_map.get(node.mux_name, 0)
+                        bits.extend(_content_bits(arm.instrument, owner, is_target, arm_commits))
                 bits.extend((target >> k) & 1 for k in range(node.select_width - 1, -1, -1))
             else:
-                select_bit = 1 if node.sib_name in open_after_map else 0
+                stays_open = node.sib_name in open_after_map
+                select_bit = 1 if stays_open else 0
                 if node.sib_name in open_now_map:
                     if node.nested:
-                        bits.extend(_walk(node.nested))
+                        bits.extend(_walk(node.nested, stays_open))
                     else:
+                        owner = f"SIB {node.sib_name!r}"
                         is_target = node.sib_name == target_sib
-                        bits.extend(
-                            _content_bits(node.instrument, f"SIB {node.sib_name!r}", is_target)
-                        )
+                        bits.extend(_content_bits(node.instrument, owner, is_target, stays_open))
                 bits.append(select_bit)
         return bits
 
-    return _walk(graph.chain)
+    return _walk(graph.chain, True)
