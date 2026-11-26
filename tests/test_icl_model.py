@@ -19,6 +19,7 @@ from warptap.icl_model import (
     ScanMuxNode,
     SibNode,
     SignalBinding,
+    iter_instruments,
     resolve_dotted_address,
     slot_name,
     validate_one_hot_data_group,
@@ -203,6 +204,44 @@ def test_slot_name_reads_the_right_field_for_each_kind():
     sib = SibNode("sib_a", _instrument("a"))
     assert slot_name(mux) == "mux_a"
     assert slot_name(sib) == "sib_a"
+
+
+def test_iter_instruments_walks_tdi_side_first_and_depth_first():
+    """Per slot in chain order; a hierarchy SIB's nested chain before the next slot; a mux's
+    arms in declaration order, each arm's nested chain before the next arm."""
+    graph = PhysicalGraph(chain=(
+        SibNode("sib_a", _instrument("a")),
+        SibNode("sib_h", None, nested=(
+            SibNode("sib_b", _instrument("b")),
+            SibNode("sib_h2", None, nested=(SibNode("sib_c", _instrument("c")),)),
+            SibNode("sib_d", _instrument("d")),
+        )),
+        ScanMuxNode("mux_m", select_width=2, arms=(
+            ScanArm(values=(2,), nested=(SibNode("sib_e", _instrument("e")),)),
+            _leaf_arm(1, "f"),
+        )),
+        SibNode("sib_g", _instrument("g")),
+    ))
+    assert [ins.name for ins in iter_instruments(graph.chain)] == list("abcdefg")
+
+
+def test_iter_instruments_yields_always_on_slots_where_they_sit():
+    chain = (
+        _instrument("top_aon"),
+        SibNode("sib_h", None, nested=(
+            _instrument("series_1"),
+            _instrument("series_2"),
+            SibNode("sib_x", _instrument("x")),
+        )),
+        ScanMuxNode("mux_m", select_width=2, arms=(
+            ScanArm(values=(1,), nested=(_instrument("arm_aon"), SibNode("sib_y", _instrument("y")))),
+            _leaf_arm(2, "z"),
+        )),
+        _instrument("tail_aon"),
+    )
+    assert [ins.name for ins in iter_instruments(chain)] == [
+        "top_aon", "series_1", "series_2", "x", "arm_aon", "y", "z", "tail_aon",
+    ]
 
 
 def _reg(name: str, address: int, width: int = 8) -> OneHotDataRegister:

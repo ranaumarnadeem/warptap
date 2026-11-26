@@ -23,7 +23,7 @@ existing no-dataclasses convention (bsr_plan.BsrCell/BsrPlan).
 from __future__ import annotations
 
 import enum
-from typing import NamedTuple, Optional, Union
+from typing import Iterator, NamedTuple, Optional, Union
 
 from warptap.errors import WarptapError
 
@@ -141,6 +141,27 @@ def slot_name(slot: "ChainSlot") -> str:
     if isinstance(slot, ScanMuxNode):
         return slot.mux_name
     return slot.sib_name
+
+
+def iter_instruments(chain: tuple["ChainSlot", ...]) -> Iterator[InstrumentNode]:
+    """Every :class:`InstrumentNode` in ``chain``, TDI side first, depth first: per slot in
+    chain order, a SIB's own instrument, or the instruments of its nested chain; per arm of
+    a mux, in declaration order, the arm's own instrument, or the instruments of its nested
+    chain; a bare :class:`InstrumentNode` in a chain (an always-on slot) where it sits. A slot
+    holding both an instrument and a nested chain (which :func:`validate_physical_graph`
+    rejects) yields the instrument first. Names are not de-duplicated."""
+    for slot in chain:
+        if isinstance(slot, InstrumentNode):
+            yield slot
+        elif isinstance(slot, ScanMuxNode):
+            for arm in slot.arms:
+                if arm.instrument is not None:
+                    yield arm.instrument
+                yield from iter_instruments(arm.nested)
+        else:
+            if slot.instrument is not None:
+                yield slot.instrument
+            yield from iter_instruments(slot.nested)
 
 
 class PhysicalGraph(NamedTuple):
