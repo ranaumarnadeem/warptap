@@ -5,29 +5,17 @@ that's Phase 5's job, cross-simulating a real inserted network against this same
 Mirrors ``test_sib_layout.py``'s own ``_mux_graph()`` shape and values where convenient, so the
 two files' numbers cross-check each other.
 
-**Two real bugs this file's own debugging found, both only once Phase 5's real RTL cross-sim
-disagreed with this file's own (self-consistently wrong) expectations:**
-
-1. ``SibNetworkRegister._read`` originally gave every select-field bit position independent,
-   unconditional read access to its own ``shift_ff[k]``. That's correct for bit 0 (the
-   register's own LSB) but wrong for every other bit: ``rtl/scan_mux_cell.v``'s own `so` is
-   wired to bit 0 (or the matched arm's relay) specifically -- bits 1..SEL_WIDTH-1 are purely
-   internal, cascaded-through but never externally observable. Fixed in
-   ``SibNetworkRegister._live_so``.
-2. That same relay, once a matched arm (leaf OR nested) is involved, makes the mux's own
-   read-back position ALIAS the exact same underlying register as the arm's own last content
-   cell/nested SIB's own bit -- an interaction ``sib_layout.compose_bits``' own simple bit-list
-   prediction doesn't model at all (it has no concept of two chain positions sharing storage).
-   Slicing a fed-and-observed round's own trace at a fixed offset (mirroring
-   ``pdl_interpreter._target_layout``'s own offset/width, matching how real ``iApply``/
-   ``iRead`` verifies a target) works fine for the flat, single-arm-value cases Phase 5's own
-   real RTL cross-sim covers (``tests/test_sib_insert_scan_mux_cross_sim.py``), but breaks
-   down for a wider WRITE arm or a nested one -- not yet fully root-caused, and not needed to
-   be: this file verifies those cases via direct internal-state inspection instead (mirroring
-   ``test_sib_insert_cross_sim.py``'s own established
-   ``test_sib_network_register_captures_only_the_open_slots_instrument_bits`` pattern), which
-   sidesteps the aliasing question entirely. The full round-trip-via-real-iApply/iRead path
-   remains authoritatively proven correct by Phase 5's own real RTL tests.
+A selected mux's select register is on the scan path, after the arm's content and before
+whatever follows the mux, where ``rtl/scan_mux_cell.v``'s ``so`` (bit 0 of the register) and
+the emitted ICL put it, so the live network is a plain shift register of
+``layout_bit_length`` bits. The delay-line and readout-order tests at the end check that, for
+a mux at the TDO end and for one with a SIB after it at the top level, inside a SIB and
+inside another mux's arm. Up to 0.0.7 the RTL's ``so`` passed the selected arm's scan-out
+around the register, and the model mirrored it (``SibNetworkRegister._live_so``): the
+register's position read back the arm's last cell, every slot after the mux received its bits
+``select_width`` cycles early, and slicing a round's trace at ``_target_layout``'s offset
+didn't recover a wider WRITE arm's or a nested arm's value. That is why the older tests here
+check internal state (``inst_po``, ``sib_po``) instead of a read-back trace.
 """
 
 from __future__ import annotations
