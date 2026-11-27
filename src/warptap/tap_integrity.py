@@ -666,7 +666,7 @@ def _network_hold_tests(
     The board scans are ``len(graph.chain) + margin`` bits long, plus the width of the
     trailing run of top-level always-on registers. With EXTEST selecting the network,
     SAMPLE/PRELOAD shifts that run: TDO shows its captured bits, then what feeds it (the
-    frozen ``so`` before it, or TDI) for as many bits as a network without the run gets."""
+    frozen ``so`` before it, or TDI) for the other ``len(graph.chain) + margin`` bits."""
     ir_width = tap.ir_width
     tests = []
     bits = len(graph.chain) + _trailing_always_on_bits(graph) + margin
