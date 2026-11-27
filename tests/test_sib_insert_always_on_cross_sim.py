@@ -51,7 +51,13 @@ from warptap.sim_io import run_verilog_testbench
 from warptap.tap_fsm import TapState
 from warptap.tap_ir import GotoState, ShiftDR, ShiftIR, bits_from_int, bits_to_int
 from warptap.tap_ir_play import shift_op_ranges, to_cycles
-from warptap.tap_model import OPCODE_IJTAG_ACCESS, TapModel
+from warptap.tap_model import (
+    OPCODE_EXTEST,
+    OPCODE_IJTAG_ACCESS,
+    OPCODE_SAMPLE_PRELOAD,
+    Instruction,
+    TapModel,
+)
 from warptap.yosys_io import ingest, write_verilog_from_json
 
 IR_WIDTH = 4
@@ -61,12 +67,12 @@ _RESET_LEAD_IN = [(0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 1, 1)]  # tms, tdi, trst_n,
 _IDLE = (0, 0, 1, 1)
 
 
-def _select() -> list:
-    """Load IJTAG_ACCESS, the instruction that selects the network of a TAP inserted with the
-    defaults."""
+def _select(opcode: int = OPCODE_IJTAG_ACCESS) -> list:
+    """Load ``opcode``, by default IJTAG_ACCESS, the instruction that selects the network of a
+    TAP inserted with the defaults."""
     return [
         GotoState(TapState.SHIFT_IR),
-        ShiftIR(IR_WIDTH, tdi=OPCODE_IJTAG_ACCESS),
+        ShiftIR(IR_WIDTH, tdi=opcode),
         GotoState(TapState.RUN_TEST_IDLE),
     ]
 
@@ -179,11 +185,13 @@ def _driven(bus: str, instrument: InstrumentNode) -> int:
 # --- the model's side ----------------------------------------------------------------------------
 
 
-def _network_model(graph: PhysicalGraph) -> tuple[TapModel, SibNetworkRegister]:
-    """TapModel + SibNetworkRegister for a TAP inserted with the defaults, the network
-    registered under IJTAG_ACCESS, reset and in Run-Test/Idle, where the reset lead-in leaves
-    the RTL."""
-    tap = TapModel(has_idcode=True, ijtag_access_opcode=OPCODE_IJTAG_ACCESS)
+def _network_model(
+    graph: PhysicalGraph, *, ijtag_access_opcode: Optional[int] = OPCODE_IJTAG_ACCESS
+) -> tuple[TapModel, SibNetworkRegister]:
+    """TapModel + SibNetworkRegister for a TAP inserted with ``ijtag_access_opcode``, the network
+    registered under the instruction that selects it, reset and in Run-Test/Idle, where the
+    reset lead-in leaves the RTL."""
+    tap = TapModel(has_idcode=True, ijtag_access_opcode=ijtag_access_opcode)
     reg = SibNetworkRegister(graph)
     tap.register_data_register(tap.network_instruction, reg)
     tap.reset()
@@ -234,13 +242,14 @@ def _cross_simulate(
     iverilog_command,
     vvp_command,
     *,
+    model: Optional[tuple[TapModel, SibNetworkRegister]] = None,
     chip_reset: bool = False,
 ) -> _Run:
     """Play ``segments`` (see :func:`_rows`) after the reset lead-in on the RTL and, row by row,
-    on :func:`_network_model`'s model, and assert they agree on every row: the TAP state,
-    instruction, strobes and TDO, and each WRITE register's committed value, the RTL's read off
-    ctrl_seen, as the edges before the row left it. One more idle row shows the last edge's
-    commits.
+    on ``model`` (by default :func:`_network_model`'s), and assert they agree on every row: the
+    TAP state, instruction, strobes and TDO, and each WRITE register's committed value, the
+    RTL's read off ctrl_seen, as the edges before the row left it. One more idle row shows the
+    last edge's commits.
 
     With ``chip_reset`` (the design inserted with ``chip_reset="rst_n"``), a row holding rst_n
     low clears every WRITE register's cells in the model, as the asynchronous clear of
@@ -252,7 +261,7 @@ def _cross_simulate(
     samples = _simulate(
         design, _RESET_LEAD_IN + rows, fixtures_dir, iverilog_command, vvp_command
     )[len(_RESET_LEAD_IN):]
-    tap, reg = _network_model(design.graph)
+    tap, reg = model if model is not None else _network_model(design.graph)
     cells = _model_cells(design.graph.chain, reg._slots)
     writes = _writes(design.graph)
     committed: list[dict] = []
@@ -285,13 +294,13 @@ def _cross_simulate(
 
 
 class _Program:
-    """A PDLInterpreter's ops after the IJTAG_ACCESS load, with every apply's target, the value
-    it wrote, and its last row: the payload scan's Update-DR, whose commits show in the next
-    row."""
+    """A PDLInterpreter's ops after ``preamble`` (by default the IJTAG_ACCESS load), with every
+    apply's target, the value it wrote, and its last row: the payload scan's Update-DR, whose
+    commits show in the next row."""
 
-    def __init__(self, design: _Design) -> None:
+    def __init__(self, design: _Design, preamble: Optional[list] = None) -> None:
         self.pdl = PDLInterpreter(design.graph, design.root)
-        self.ops: list = _select()
+        self.ops: list = list(_select() if preamble is None else preamble)
         self.applies: list[tuple[str, Optional[int], int]] = []
         self.reads = 0
 
@@ -710,3 +719,109 @@ def test_a_chip_reset_clears_always_on_write_registers_until_a_scan_restores_the
     assert {row["seg"] for row in run.committed[cleared : seg_r_payload + 1]} == {0}
     assert {row["seg"] for row in run.committed[seg_r_payload + 1 :]} == {0b10}
     assert [r.passed for r in check_reads(program.ops, run.observed)] == [True] * 4
+
+
+# --- SAMPLE/PRELOAD in the EXTEST mode -----------------------------------------------------------
+
+
+class _SamplePreloadTail:
+    """SAMPLE/PRELOAD's data register in a TAP inserted with ``ijtag_access_opcode=None``, where
+    tap_core puts the network's tail on TDO without the network being selected: every
+    instrument cell captures (``capture_unselected``), the trailing run of top-level always-on
+    registers shifts (``shift_unselected``), and nothing commits."""
+
+    def __init__(self, network: SibNetworkRegister) -> None:
+        self._network = network
+
+    def capture(self) -> None:
+        self._network.capture_unselected()
+
+    def shift(self, tdi: int) -> int:
+        return self._network.shift_unselected(tdi)
+
+    def update(self) -> None:
+        pass
+
+
+_SAMPLE_BITS = 16
+_SAMPLE_PATTERNS = (0b1011_0010_1110_0101, 0b0110_1101_0001_1011)
+
+# Networks whose trailing run of top-level always-on registers follows a SIB, follows a mux, is
+# the whole chain, or is empty; each with what the first SAMPLE/PRELOAD scan below shows at TDO,
+# in order, worked out from the state _visit_every_instrument's program leaves.
+_TAILS = {
+    "after_a_sib": (
+        (
+            _write("w", 0, 1),
+            SibNode("sib_a", _read("a", 2, 0b10)),
+            _read("t1", 2, 0b01),
+            _write("t2", 2, 3, 4),
+        ),
+        # t2's last commit (0b110) and t1's 0b01, last bit first, then the frozen bit of
+        # sib_a, open since a was read, whatever TDI is.
+        [1, 1, 0] + [0, 1] + [1] * 11,
+    ),
+    "after_a_selected_mux": (
+        (
+            ScanMuxNode("mux_a", 2, arms=(
+                ScanArm((1,), instrument=_read("m1", 2, 0b01)),
+                ScanArm((2,), instrument=_write("m2", 0, 1)),
+            )),
+            _read("t", 3, 0b011),
+            _write("tw", 2, 3),
+        ),
+        # tw's 0b10 and t's 0b011, then bit 0 of mux_a's frozen select register: the read of
+        # m2 left it on value 2.
+        [1, 0] + [0, 1, 1] + [0] * 11,
+    ),
+    "all_always_on": (
+        (_read("p", 2, 0b01), _write("q", 0, 1, 2), _read("r", 1, 1)),
+        # The whole chain moves, fed by TDI: r's 1, q's 0b110 and p's 0b01, then the pattern
+        # six bits late.
+        [1] + [1, 1, 0] + [0, 1] + bits_from_int(_SAMPLE_PATTERNS[0], _SAMPLE_BITS)[:10],
+    ),
+    "none_after_the_last_sib": (
+        (_write("w", 0, 1), _read("r", 2, 0b10), SibNode("sib_a", _read("a", 2, 0b01))),
+        # Nothing after sib_a: its frozen bit, open, on every cycle.
+        [1] * 16,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", list(_TAILS))
+def test_sample_preload_in_the_extest_mode_shifts_only_the_trailing_always_on_registers(
+    shape, fixtures_dir, yosys_command, iverilog_command, vvp_command
+):
+    """With ijtag_access_opcode=None, EXTEST selects the network and SAMPLE/PRELOAD puts its
+    tail on TDO without selecting it: the SIBs and muxes hold still, and only the top-level
+    always-on registers after the last of them move bits to TDO, fed by the frozen slot before
+    them, or by TDI when the chain has nothing else. The RTL matches the model, with
+    shift_unselected under SAMPLE/PRELOAD, on every cycle, and nothing commits: under EXTEST
+    again every WRITE register reads back what was written before."""
+    chain, sampled = _TAILS[shape]
+    design = _insert(fixtures_dir, yosys_command, chain, ijtag_access_opcode=None)
+    tap, reg = _network_model(design.graph, ijtag_access_opcode=None)
+    tap.register_data_register(Instruction.SAMPLE_PRELOAD, _SamplePreloadTail(reg))
+    program = _Program(design, preamble=_select(OPCODE_EXTEST))
+    written = _visit_every_instrument(program, design.graph)
+    sample_scan = len([op for op in program.ops if isinstance(op, (ShiftIR, ShiftDR))]) + 1
+    program.ops += _select(OPCODE_SAMPLE_PRELOAD)
+    for pattern in _SAMPLE_PATTERNS:
+        program.ops += [
+            GotoState(TapState.SHIFT_DR),
+            ShiftDR(_SAMPLE_BITS, tdi=pattern),
+            GotoState(TapState.RUN_TEST_IDLE),
+        ]
+    program.ops += _select(OPCODE_EXTEST)
+    for instrument in iter_instruments(design.graph.chain):
+        program.apply(instrument.name, read=written.get(instrument.name, instrument.capture_value))
+
+    run = _cross_simulate(
+        design, [("ops", program.ops)], fixtures_dir, iverilog_command, vvp_command,
+        model=(tap, reg),
+    )
+
+    assert [r.passed for r in check_reads(program.ops, run.observed)] == [True] * program.reads
+    assert run.committed[-1] == written
+    _assert_written_values_only(program, run)
+    assert bits_from_int(run.observed[sample_scan], _SAMPLE_BITS) == sampled
