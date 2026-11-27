@@ -14,7 +14,7 @@ the RTL's read off ``ctrl_seen``, so after every Update-DR too. Checking only at
 miss a lost held value: a register that commits 0 in an opening round and gets its value back
 in the next scan ends with the right value, but drives a glitch onto its signal between the two
 scans. Reads go through ``pdl_verify.check_reads`` on the RTL's TDO. READ registers are fixed
-stubs.
+stubs. The over-shift probe is checked on raw TDO, with no model.
 """
 
 from __future__ import annotations
@@ -43,10 +43,12 @@ from warptap.netlist import Netlist
 from warptap.pdl_interpreter import PDLInterpreter
 from warptap.pdl_verify import check_reads
 from warptap.sib_insert import insert_sib_network
+from warptap.sib_layout import layout_bit_length
 from warptap.sib_model import SibNetworkRegister
+from warptap.sib_overshift import build_overshift_ops, default_sentinel_pattern
 from warptap.sim_io import run_verilog_testbench
 from warptap.tap_fsm import TapState
-from warptap.tap_ir import GotoState, ShiftIR, bits_to_int
+from warptap.tap_ir import GotoState, ShiftDR, ShiftIR, bits_from_int, bits_to_int
 from warptap.tap_ir_play import shift_op_ranges, to_cycles
 from warptap.tap_model import OPCODE_IJTAG_ACCESS, TapModel
 from warptap.yosys_io import ingest, write_verilog_from_json
@@ -525,3 +527,69 @@ def test_without_held_values_the_rtl_shows_the_lost_value(
     assert check_reads(program.ops, run.observed)[-1].passed is False
     with pytest.raises(AssertionError, match="ctl changed from 0b101 to 0b0 "):
         _assert_written_values_only(program, run)
+
+
+# --- the over-shift probe on raw TDO, no model ---------------------------------------------------
+
+MARGIN = 8
+
+
+def _probe_chain() -> tuple:
+    """Always-on registers at both ends of the top-level chain, and in sib_h's segment one
+    before a mux, one in the nested chain of the mux's arm 2 beside sib_q, and one after the
+    mux."""
+    return (
+        _read("head_r", 2, 0b10),
+        SibNode("sib_h", None, nested=(
+            _write("seg_w", 0, 1, 2),
+            ScanMuxNode("mux_a", 2, arms=(
+                ScanArm((1,), instrument=_read("m1", 1, 1)),
+                ScanArm((2,), nested=(
+                    _read("arm_r", 3, 0b011), SibNode("sib_q", _read("q", 2, 0b01)),
+                )),
+            )),
+            _read("after_mux_r", 1, 1),
+        )),
+        _write("tail_w", 3, 4),
+    )
+
+
+def test_the_overshift_sentinel_returns_after_the_layout_length(
+    fixtures_dir, yosys_command, iverilog_command, vvp_command
+):
+    """Model-free. The program opens sib_h and puts mux_a on arm 2 (reading arm_r), then
+    writes seg_w and tail_w, each in one scan: their paths are open already. The probe of that
+    configuration needs no opening round. Its path is head_r (2), seg_w (3), arm_r (3), sib_q's
+    bit (1), mux_a's select register (2), after_mux_r (1), sib_h's bit (1) and tail_w (2): the
+    sentinel fed first comes back at TDO after exactly those 15 bits, behind what the probe's
+    Capture-DR loaded."""
+    design = _insert(fixtures_dir, yosys_command, _probe_chain())
+    program = _Program(design)
+    program.apply("arm_r", read=0b011)
+    program.apply("seg_w", write=0b101)
+    program.apply("tail_w", write=0b10)
+    opened = program.pdl._currently_open
+    assert opened == {"sib_h": 1, "mux_a": 2}
+    probe = build_overshift_ops(design.graph, opened, currently_open=opened, margin=MARGIN)
+    assert len([op for op in probe if isinstance(op, ShiftDR)]) == 1
+    ops = program.ops + probe
+
+    rows, ranges = _rows([("ops", ops)])
+    samples = _simulate(
+        design, _RESET_LEAD_IN + rows, fixtures_dir, iverilog_command, vvp_command
+    )[len(_RESET_LEAD_IN):]
+    assert [r.passed for r in check_reads(ops, _rtl_tdo(samples, ranges))] == [True]
+
+    start, bits = ranges[-1]
+    length = layout_bit_length(design.graph, opened)
+    assert length == 2 + 3 + 3 + 1 + 2 + 1 + 1 + 2
+    assert bits == length + MARGIN
+    raw = [sample.tap[5] for sample in samples[start : start + bits]]
+    assert raw[length:] == bits_from_int(default_sentinel_pattern(MARGIN), MARGIN), raw
+    # What the Capture-DR loaded, TDO end first: tail_w's 0b10 and sib_h's bit (open), then in
+    # sib_h's segment after_mux_r's 1, mux_a's select register (2, bit 0 first), sib_q's bit
+    # (closed), arm_r's 0b011 and seg_w's 0b101, then head_r's 0b10. Every register's last bit
+    # comes first.
+    assert raw[:length] == (
+        [1, 0] + [1] + [1] + [0, 1] + [0] + [0, 1, 1] + [1, 0, 1] + [1, 0]
+    ), raw
