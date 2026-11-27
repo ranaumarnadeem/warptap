@@ -94,9 +94,15 @@ def _select_state(chain: tuple, states: list) -> dict:
 
 class _Network:
     """A PDLInterpreter over ``chain`` and the model its program plays on, each iApply's ops as
-    they are emitted."""
+    they are emitted.
 
-    def __init__(self, chain: tuple):
+    Every scan must shift the model's live length. With ``keep_others`` (the default), every
+    Update-DR of an apply must also leave each WRITE register in the model as it was before
+    the apply, except the target on the payload scan, the last one: a register that commits in
+    an opening round commits again in the payload scan, so a value lost in the first and put
+    back by the second shows only between the scans."""
+
+    def __init__(self, chain: tuple, *, keep_others: bool = True):
         self.graph = PhysicalGraph(chain=chain)
         validate_physical_graph(self.graph)
         root = ModuleInstance(
@@ -110,20 +116,35 @@ class _Network:
         self.reg.reset()
         self.tap.tick(0, 0)  # TEST_LOGIC_RESET -> RUN_TEST_IDLE settle
         self.observed = play(self.tap, _SELECT)
+        self.keep_others = keep_others
 
     def apply(self, name: str, *, write=None, read=None, field=None) -> list[ShiftDR]:
         """iTarget ``name``, then iWrite ``write`` and iRead ``read`` (each with ``field``) if
-        given, then iApply, played on the model. Returns the apply's DR scans."""
+        given, then iApply, played on the model scan by scan. Returns the apply's DR scans."""
+        before = self.committed()
         self.pdl.iTarget(name)
         if write is not None:
             self.pdl.iWrite(write, field=field)
         if read is not None:
             self.pdl.iRead(read, field=field)
         ops = self.pdl.iApply()
-        self.observed += play(self.tap, ops)
+        scans = [op for op in ops if isinstance(op, ShiftDR)]
+        done = 0
+        for op in ops:
+            if isinstance(op, ShiftDR):
+                assert op.bits == len(self.reg._live_layout())
+                done += 1
+            self.observed += play(self.tap, [op])
+            updated = isinstance(op, GotoState) and op.state is TapState.RUN_TEST_IDLE
+            if self.keep_others and updated:
+                now = self.committed()
+                expected = dict(before)
+                if done == len(scans) and name in now:
+                    expected[name] = now[name]  # the payload; each test checks it
+                assert now == expected, f"{name}: scan {done} of {len(scans)}"
         live = len(self.reg._live_layout())
         assert layout_bit_length(self.graph, self.pdl._currently_open) == live
-        return [op for op in ops if isinstance(op, ShiftDR)]
+        return scans
 
     def reads(self) -> list[bool]:
         """Whether each read so far saw what it expected, in program order."""
@@ -175,8 +196,10 @@ def test_a_top_level_read_register_reads_its_capture_value():
 
 
 def test_a_top_level_target_after_a_selected_mux_scans_through_its_arm():
-    """mux_a stays on the arm the previous apply selected, so the always-on registers' scans
-    pass through m1's content and mux_a's select register first."""
+    """On a cold start mux_a is bypassed, and the first apply, a read with no opening round,
+    finds the register past it. Then mux_a stays on the arm the previous apply selected, so
+    the always-on registers' scans pass through m1's content and mux_a's select register
+    first."""
     net = _Network((
         ScanMuxNode("mux_a", select_width=2, arms=(
             ScanArm(values=(1,), instrument=_read("m1", 3, 0b011)),
@@ -186,6 +209,7 @@ def test_a_top_level_target_after_a_selected_mux_scans_through_its_arm():
         _read("aon_r", 2, 0b01),
         SibNode("sib_after", _read("after", 2, 0b10)),
     ))
+    assert [scan.bits for scan in net.apply("aon_r", read=0b01)] == [2 + 2 + 2 + 1]
     net.apply("m1", read=0b011)
     assert [scan.bits for scan in net.apply("aon_w", write=0b10)] == [3 + 2 + 2 + 2 + 1]
     assert net.committed() == {"aon_w": 0b10}
@@ -193,7 +217,7 @@ def test_a_top_level_target_after_a_selected_mux_scans_through_its_arm():
     net.apply("aon_r", read=0b01)
     assert net.select_state() == {"mux_a": 1, "sib_after": 0}
     net.apply("after", read=0b10)
-    assert net.reads() == [True] * 4
+    assert net.reads() == [True] * 5
 
 
 def test_fields_of_top_level_always_on_registers():
@@ -397,7 +421,7 @@ def test_a_target_in_a_sibs_segment_leaves_the_open_write_leaf_beside_it_alone(h
     net = _Network((
         SibNode("sib_s", None, nested=(SibNode("sib_t", _write("t", 3)), _read("aon", 2, 0b01))),
         SibNode("sib_b", _read("b", 1, 1)),
-    ))
+    ), keep_others=held)
     assert len(net.apply("t", write=0b110)) == 3
     assert len(net.apply("aon", read=0b01)) == 1
     assert net.select_state() == {"sib_s": 1, "sib_t": 1, "sib_b": 0}
