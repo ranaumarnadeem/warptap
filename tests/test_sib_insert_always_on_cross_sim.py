@@ -26,6 +26,7 @@ from typing import NamedTuple, Optional
 import pytest
 from tdo_trace import model_tdo, tdo_bit
 
+from warptap import pdl_interpreter
 from warptap.icl_model import (
     InstrumentDirection,
     InstrumentNode,
@@ -408,3 +409,119 @@ def test_a_pdl_program_matches_the_model_on_every_cycle(
     assert [r.passed for r in check_reads(program.ops, run.observed)] == [True] * program.reads
     assert run.committed[-1] == written
     _assert_written_values_only(program, run)
+
+
+# --- held values on the RTL ----------------------------------------------------------------------
+
+
+def _held_chain() -> tuple:
+    """WRITE registers of every kind: SIB-gated (w), always-on at the top level (ctl), a mux's
+    leaf arm (arm_w), always-on in the mux's other arm (arm_aon), and in sib_s's segment a
+    SIB-gated one (t) beside an always-on one (seg). READ registers beside them, aon_r always
+    on at the top level."""
+    return (
+        SibNode("sib_w", _write("w", 0, 1)),
+        _write("ctl", 2, 3, 4),
+        ScanMuxNode("mux_m", 2, arms=(
+            ScanArm((1,), instrument=_write("arm_w", 5, 6)),
+            ScanArm((2,), nested=(_write("arm_aon", 7, 8), SibNode("sib_q", _read("q", 1, 1)))),
+        )),
+        SibNode("sib_s", None, nested=(
+            SibNode("sib_t", _write("t", 9, 10)),
+            _write("seg", 11, 12, 13),
+            SibNode("sib_u", _read("u", 2, 0b10)),
+        )),
+        _read("aon_r", 2, 0b01),
+    )
+
+
+# The targets after the held register's write, in this order, three times over. t, u and seg
+# are under sib_s and the others aren't, so sib_s closes and opens again in between.
+_RETARGETS = ["w", "t", "arm_w", "u", "arm_aon", "seg", "q", "ctl", "aon_r"]
+
+
+@pytest.fixture(scope="module")
+def held_design(fixtures_dir, yosys_command) -> _Design:
+    return _insert(fixtures_dir, yosys_command, _held_chain())
+
+
+def _write_then_retarget(design: _Design, held: str, value: int) -> _Program:
+    """Write ``value`` into ``held``, then each of _RETARGETS but ``held``, three times over: a
+    WRITE register written a value that changes every time, a READ register read. Then read
+    ``held`` back."""
+    widths = {instrument.name: instrument.width for instrument in _writes(design.graph)}
+    captures = {
+        instrument.name: instrument.capture_value
+        for instrument in iter_instruments(design.graph.chain)
+    }
+    program = _Program(design)
+    program.apply(held, write=value)
+    for turn in range(3):
+        for k, name in enumerate(_RETARGETS):
+            if name == held:
+                continue
+            if name in widths:
+                program.apply(name, write=1 + (turn + k) % ((1 << widths[name]) - 1))
+            else:
+                program.apply(name, read=captures[name])
+    program.apply(held, read=value)
+    return program
+
+
+@pytest.mark.parametrize(
+    ("held", "value"), [("ctl", 0b101), ("seg", 0b011)], ids=["top_level", "in_a_sibs_segment"]
+)
+def test_a_written_always_on_register_keeps_its_signal_through_other_targets(
+    held, value, held_design, fixtures_dir, iverilog_command, vvp_command
+):
+    """ctl commits on every Update-DR of a network scan, seg on every one that keeps sib_s
+    open: other targets' opening rounds and payload scans, SIB-gated, in a mux arm and always
+    on. Each of them shifts the register's held value back in, so once written its signal never
+    changes again, on any cycle, while every other WRITE register is written three times."""
+    program = _write_then_retarget(held_design, held, value)
+
+    run = _cross_simulate(
+        held_design, [("ops", program.ops)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    shows = program.applies[0][2] + 1  # the first row after the write's Update-DR
+    assert {row[held] for row in run.committed[:shows]} == {0}
+    assert {row[held] for row in run.committed[shows:]} == {value}
+    for name in run.committed[-1]:
+        if name != held:
+            assert len({row[name] for row in run.committed}) == 4, name  # 0, then three writes
+    assert [r.passed for r in check_reads(program.ops, run.observed)] == [True] * program.reads
+    _assert_written_values_only(program, run)
+    updates = sum(sample.tap[4] for sample in run.samples[shows:])
+    assert updates > 3 * len(_RETARGETS)
+
+
+def test_without_held_values_the_rtl_shows_the_lost_value(
+    monkeypatch, held_design, fixtures_dir, iverilog_command, vvp_command
+):
+    """The check above can fail: with the held values taken away (every compose_bits call
+    without held, as the interpreter was before them) the RTL still matches the model, cycle by
+    cycle, but the first Update-DR after ctl's write, the opening round for w, commits 0 into
+    ctl, and its signal stays 0 until the read at the end, which fails: that scan captures the
+    0 before its own Update-DR commits the interpreter's 0b101."""
+    compose_bits = pdl_interpreter.compose_bits
+
+    def compose_bits_without_held(*args, held=None, **kwargs):
+        return compose_bits(*args, **kwargs)
+
+    monkeypatch.setattr(pdl_interpreter, "compose_bits", compose_bits_without_held)
+    program = _write_then_retarget(held_design, "ctl", 0b101)
+
+    run = _cross_simulate(
+        held_design, [("ops", program.ops)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    shows = program.applies[0][2] + 1
+    update = next(row for row in range(shows, len(run.samples)) if run.samples[row].tap[4])
+    last = program.applies[-1][2]
+    assert {row["ctl"] for row in run.committed[shows : update + 1]} == {0b101}
+    assert {row["ctl"] for row in run.committed[update + 1 : last + 1]} == {0}
+    assert run.committed[last + 1]["ctl"] == 0b101
+    assert check_reads(program.ops, run.observed)[-1].passed is False
+    with pytest.raises(AssertionError, match="ctl changed from 0b101 to 0b0 "):
+        _assert_written_values_only(program, run)
