@@ -640,7 +640,7 @@ _TRAILING_RUNS = {
         (InstrumentNode("p", 2, 0b01), InstrumentNode("q", 3, 0b110)),
         [1, 1, 0] + [0, 1] + _sentinel(2 + 5 + MARGIN)[: 2 + MARGIN],
     ),
-    # No run: sib_a's frozen bit for the whole scan, which is as long as without head.
+    # No run: sib_a's frozen bit for the whole scan, len(chain) + margin bits long.
     "no_run": (
         (InstrumentNode("head", 3, 0b011), SibNode("sib_a", InstrumentNode("a", 2, 0b10))),
         [1] * (2 + MARGIN),
@@ -764,9 +764,10 @@ def _states_after_updates(program: IntegrityProgram, graph: PhysicalGraph, tap: 
 def test_write_readback_starts_from_the_state_its_interpreter_assumes(tap, network_hold):
     """PDLInterpreter starts from an all-closed network with every WRITE register 0. On the
     model, every Update-DR before write_readback leaves every WRITE register 0 (top_w commits
-    on each of them, seg_w and arm_w on those that keep their segment live), and the network
-    is all closed when the interpreter's first scan starts: after network_hold, or without it
-    after the close scan the first write_readback test starts with."""
+    on each one under the network's instruction, seg_w and arm_w on those that keep their
+    segment live), and the network is all closed when the interpreter's first scan starts:
+    after network_hold, or without it after the close scan the first write_readback test
+    starts with."""
     graph = _always_on_graph()
     program = _always_on_program(graph, tap=tap, network_hold=network_hold)
     states = _states_after_updates(program, graph, tap)
