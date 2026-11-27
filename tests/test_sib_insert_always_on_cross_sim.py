@@ -14,7 +14,8 @@ the RTL's read off ``ctrl_seen``, so after every Update-DR too. Checking only at
 miss a lost held value: a register that commits 0 in an opening round and gets its value back
 in the next scan ends with the right value, but drives a glitch onto its signal between the two
 scans. Reads go through ``pdl_verify.check_reads`` on the RTL's TDO. READ registers are fixed
-stubs. The over-shift probe is checked on raw TDO, with no model.
+stubs, except in the test that reads a real signal. The over-shift probe is checked on raw TDO,
+with no model.
 """
 
 from __future__ import annotations
@@ -87,6 +88,7 @@ def _read(name: str, width: int, capture_value: int, **fields) -> InstrumentNode
 class _Design(NamedTuple):
     graph: PhysicalGraph
     root: ModuleInstance
+    netlist: Netlist
     verilog: str
 
 
@@ -102,7 +104,7 @@ def _insert(fixtures_dir, yosys_command, chain, **options) -> _Design:
     netlist = Netlist.from_json(raw)
     insert_sib_network(netlist, _TOP, graph, yosys_command=yosys_command, **options)
     verilog = write_verilog_from_json(netlist.to_json(), yosys_command=yosys_command)
-    return _Design(graph, root, verilog)
+    return _Design(graph, root, netlist, verilog)
 
 
 # --- the RTL's side ------------------------------------------------------------------------------
@@ -112,6 +114,7 @@ class _Sample(NamedTuple):
     """One row of tb_control_bus.v's trace, sampled before the row's rising TCK edge."""
 
     tap: tuple  # state, instruction, capture_dr, shift_dr, update_dr, TDO (None while released)
+    status: str  # status_out, MSB first
     bus: str  # ctrl_seen, MSB first: what the WRITE cells drive
 
 
@@ -135,9 +138,9 @@ def _simulate(design, rows, fixtures_dir, iverilog_command, vvp_command) -> list
     for line in stdout.splitlines():
         if not line.startswith("TRACE,"):
             continue
-        _, state, instruction, capture, shift, update, tdo, _status, bus = line.split(",")
+        _, state, instruction, capture, shift, update, tdo, status, bus = line.split(",")
         tap = (int(state), int(instruction), int(capture), int(shift), int(update))
-        samples.append(_Sample((*tap, tdo_bit(state, tdo)), bus))
+        samples.append(_Sample((*tap, tdo_bit(state, tdo)), status, bus))
     assert len(samples) == len(rows)
     return samples
 
@@ -284,6 +287,10 @@ class _Program:
             self.reads += 1
         self.ops += self.pdl.iApply()
         self.applies.append((name, write, len(to_cycles(self.ops)) - 1))
+
+    def wait(self, count: int) -> None:
+        self.pdl.iRunLoop(count)
+        self.ops.append(self.pdl.program[-1])
 
 
 def _assert_written_values_only(program: _Program, run: _Run) -> None:
@@ -593,3 +600,45 @@ def test_the_overshift_sentinel_returns_after_the_layout_length(
     assert raw[:length] == (
         [1, 0] + [1] + [1] + [0, 1] + [0] + [0, 1, 1] + [1, 0, 1] + [1, 0]
     ), raw
+
+
+# --- a real signal, through capture_sync's synchronizer or not -----------------------------------
+
+
+@pytest.mark.parametrize("sync", [True, False], ids=["capture_sync", "plain"])
+def test_an_always_on_read_register_reads_a_real_signal(
+    sync, fixtures_dir, yosys_command, iverilog_command, vvp_command
+):
+    """status_r, always on in sib_h's segment, observes status_out[2:0], which is ctrl_in[2:0]
+    one clock later, and ctl, always on at the top level, drives ctrl_in[2:0]. ctl is written
+    while sib_h is closed, so by the time status_r is on the scan path the signal has been
+    stable for longer than the synchronizer's two TCK edges, and every capture shows 0b011, the
+    model's capture_value. Held values keep ctl, and so the signal, stable after that."""
+    signal = tuple(SignalBinding("status_out", k) for k in range(3))
+    chain = (
+        _write("ctl", 0, 1, 2),
+        SibNode("sib_h", None, nested=(
+            _read("status_r", 3, 0b011, signal_bits=signal, capture_sync=sync),
+            _write("seg_w", 4, 5),
+        )),
+    )
+    design = _insert(fixtures_dir, yosys_command, chain)
+    cells = design.netlist.to_json()["modules"][_TOP]["cells"]
+    expected_type = "bc1_shift_only_sync" if sync else "bc1_shift_only"
+    assert {cells[f"warptap_aon_status_r_inst_{k}"]["type"] for k in range(3)} == {expected_type}
+    program = _Program(design)
+    program.apply("ctl", write=0b011)
+    program.wait(3)
+    program.apply("status_r", read=0b011)
+    program.apply("seg_w", write=0b10)
+    program.apply("status_r", read=0b011)
+    program.apply("ctl", read=0b011)
+    program.apply("seg_w", read=0b10)
+
+    run = _cross_simulate(
+        design, [("ops", program.ops)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    assert [r.passed for r in check_reads(program.ops, run.observed)] == [True] * 4
+    assert run.committed[-1] == {"ctl": 0b011, "seg_w": 0b10}
+    assert {sample.status[-3:] for sample in run.samples[-20:]} == {"011"}
