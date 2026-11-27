@@ -29,12 +29,13 @@ here runs, in order:
    and probed the same way; then ``open_all``, every SIB outside a mux at once;
 9. the network holding still (``network_hold``): ``extest`` and then ``sample_preload``, each a
    scan through BYPASS (without an ``ijtag_access_opcode``, only ``sample_preload``, where
-   SAMPLE/PRELOAD puts the network's tail on TDO for the whole scan without selecting the
-   network), then ``network_hold`` (one scan through the network as the probes left it, paused
-   holding an alternating pattern and then its complement, which ends by closing every SIB);
-10. ``write_readback_<instrument>``: each WRITE instrument written with an alternating
-    pattern P and read back (Capture-DR captures what it last committed), then ~P, then 0
-    (``write_readback``);
+   SAMPLE/PRELOAD puts the network's tail on TDO without selecting the network, so nothing
+   moves but a trailing run of always-on registers, below), then ``network_hold`` (one scan
+   through the network as the probes left it, paused holding an alternating pattern and then
+   its complement, which ends by closing every SIB);
+10. ``write_readback_<instrument>``: each WRITE instrument, an always-on one included, written
+    with an alternating pattern P and read back (Capture-DR captures what it last committed),
+    then ~P, then 0 (``write_readback``);
 11. ``tms_reset``: five TMS=1 cycles (no TRST), then the reset instruction's scan again --
     IEEE 1149.1's Test-Logic-Reset reload.
 
@@ -42,22 +43,41 @@ Every probe starts from an all-closed network: :func:`~warptap.sib_retarget.
 stage_open_sequence` leaves an already-open SIB it isn't asked about open, so each probe is
 preceded by one scan that closes whatever the last one opened.
 
+An always-on register, a bare :class:`~warptap.icl_model.InstrumentNode` in a chain (in the
+scan path whenever its segment is, with no select bit), gets no probe of its own. Its cells
+reach TDO in every scan that has its segment live: every network scan, for one at the top
+level; for one in a SIB's segment or a mux arm's nested chain, the probes that open that SIB
+or select that arm, those of the SIBs inside it, and the scans after them until the segment
+closes again. Probes and close scans feed 0 into all the content on their path, so they commit
+0 into each always-on WRITE register whose gate stays live across them: one at the top level
+on every network scan, one in a segment while the scan keeps the segment live. The
+:class:`~warptap.pdl_interpreter.PDLInterpreter` that builds ``write_readback`` therefore finds
+the network as it assumes, all closed (after ``network_hold``, or after one close scan without
+it) with every WRITE register 0. With EXTEST selecting the network, SAMPLE/PRELOAD shifts the
+run of top-level always-on registers after the last top-level SIB or mux
+(:meth:`~warptap.sib_model.SibNetworkRegister.shift_unselected`): ``sample_preload`` shows
+their captured bits, then what feeds the run (the frozen ``so`` of the slot before it, or TDI
+when every top-level slot is always on), and is longer by the run's width.
+
 The expected TDO comes from :class:`~warptap.tap_model.TapModel` with
 :class:`~warptap.sib_model.SibNetworkRegister` registered under the network's instruction, and
-under SAMPLE/PRELOAD the network's tail (:meth:`~warptap.sib_model.SibNetworkRegister.tail`;
-BYPASS with IJTAG_ACCESS), stepped through every TCK cycle. A READ instrument bound to a
-design signal (a *live* one) captures a value the model can't know, so two models run in
-lockstep, their live instruments capturing all 0s and all 1s; a TDO bit on which they
-disagree carries a live value and is don't-care (``care=False``). A probe's fed bits fully
-replace the chain's content, so a
-captured value reaches TDO but never a SIB's state, and the two models only ever disagree
+under SAMPLE/PRELOAD the network's tail
+(:meth:`~warptap.sib_model.SibNetworkRegister.shift_unselected`; BYPASS with IJTAG_ACCESS),
+stepped through every TCK cycle. A READ instrument bound to a design signal (a *live* one,
+always-on or not) captures a value the model can't know, so two models run in lockstep, their
+live instruments capturing all 0s and all 1s; a TDO bit on which they disagree carries a live
+value and is don't-care (``care=False``). Every scan through the network shifts at least its
+live length, so the fed bits replace all of the chain's content: a captured value reaches TDO
+but never a SIB's state or a WRITE register's commit, and the two models only ever disagree
 bit-for-bit. ``live_values`` pins a live instrument to a known value instead.
 
 What the program can't see: whatever a TAP register does while another instruction is
 selected (every DR read starts with a capture), decodes of the opcodes Update-IR never
-latches (it normalizes every unimplemented one to BYPASS), TDO outside the shift states, and
+latches (it normalizes every unimplemented one to BYPASS), TDO outside the shift states,
 mostly a SIB's capture (it recaptures the state it last committed, which its shift bit
-normally already holds). A fault simulator grading the program finds those faults
+normally already holds), and a WRITE register's commit gate on the edge that closes its SIB,
+its arm or its segment (the program closes one only while the register holds 0, and the
+closing scan feeds it 0). A fault simulator grading the program finds those faults
 undetected.
 
 A consumer plays :attr:`IntegrityProgram.cycles` one TCK period each: TMS, TDI and TRST_N
