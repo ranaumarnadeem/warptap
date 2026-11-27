@@ -53,56 +53,52 @@ class PDLError(WarptapError):
 
 
 def _target_layout(
-    graph: PhysicalGraph, opened: dict[str, int], target_sib: str
+    graph: PhysicalGraph, opened: dict[str, int], instrument_name: str
 ) -> tuple[int, int]:
-    """(offset, width) of ``target_sib``'s own instrument-content bits within
+    """(offset, width) of instrument ``instrument_name``'s content bits within
     ``compose_bits``'s position-ordered output for the ``opened`` configuration -- offset
     counts from index 0 (nearest TDI), the same convention ``compose_bits`` itself uses.
-    Recurses into an open hierarchy slot's own nested sub-chain, matching sib_layout.py's
-    own recursive walk (if the target isn't inside a given nested sub-chain, its full
-    contribution -- via layout_bit_length, reused rather than re-derived -- is skipped over
-    to keep counting the remaining siblings correctly).
+    ``opened`` maps each open SIB to ``1`` and each mux to its value, as ``iApply``'s own
+    ``self._currently_open`` does.
 
-    ``opened`` is always ``dict[str, int]`` here -- ``iApply``'s own ``self._currently_open``,
-    which ``sib_retarget.stage_open_sequence`` always returns as a dict, even for a pure-SibNode
-    network (implicit value ``1``). For a :class:`~warptap.icl_model.ScanMuxNode`, ``target_sib``
-    naming the mux itself means its *currently matched* arm's own instrument is the real
-    target -- mirrors ``compose_bits``'s own ``node.mux_name == target_sib`` check exactly (an
-    ``open_path_to``-derived ``target_sib`` only ever equals a mux's name when that mux's own
-    matched arm directly gates the target instrument, never a bare hierarchy node -- the same
-    invariant that already lets the plain-SIB branch below assume ``node.instrument`` is set
-    whenever ``node.sib_name == target_sib``).
-
-    The matched arm's content comes before the mux's select register in the scan path, as a
-    SIB's instrument comes before the SIB's own bit (``rtl/scan_mux_cell.v``'s ``so`` is
-    bit 0 of that register), so the offset means the same for both."""
+    The instrument must be on the scan path for ``opened``: a leaf SIB's while that SIB is
+    open, a leaf arm's while its mux is on that arm, or an always-on one wherever its chain is
+    live. The walk recurses into a live nested chain and, when the instrument isn't in it,
+    skips the chain's whole length (``layout_bit_length``). An always-on instrument adds its
+    width and has no select bit. A SIB's or an arm's content comes before that slot's select
+    bit or register (``rtl/scan_mux_cell.v``'s ``so`` is bit 0 of the register), so the offset
+    means the same for every kind."""
 
     def _walk(chain: tuple, base_offset: int) -> Optional[tuple[int, int]]:
         offset = base_offset
         for node in chain:
-            if isinstance(node, ScanMuxNode):
+            if isinstance(node, InstrumentNode):  # always on
+                if node.name == instrument_name:
+                    return offset, node.width
+                offset += node.width
+            elif isinstance(node, ScanMuxNode):
                 value = opened.get(node.mux_name)
                 arm = next((a for a in node.arms if value in a.values), None) if value is not None else None
-                if node.mux_name == target_sib:
-                    return offset, arm.instrument.width
                 if arm is not None:
                     if arm.nested:
                         found = _walk(arm.nested, offset)
                         if found is not None:
                             return found
                         offset += layout_bit_length(PhysicalGraph(chain=arm.nested), opened)
+                    elif arm.instrument.name == instrument_name:
+                        return offset, arm.instrument.width
                     else:
                         offset += arm.instrument.width
                 offset += node.select_width
             else:
-                if node.sib_name == target_sib:
-                    return offset, node.instrument.width
                 if node.sib_name in opened:
                     if node.nested:
                         found = _walk(node.nested, offset)
                         if found is not None:
                             return found
                         offset += layout_bit_length(PhysicalGraph(chain=node.nested), opened)
+                    elif node.instrument.name == instrument_name:
+                        return offset, node.instrument.width
                     else:
                         offset += node.instrument.width
                 offset += 1
@@ -110,7 +106,9 @@ def _target_layout(
 
     found = _walk(graph.chain, 0)
     if found is None:
-        raise AssertionError(f"{target_sib!r} not found in graph.chain")
+        raise AssertionError(
+            f"instrument {instrument_name!r} is not on the scan path for {opened!r}"
+        )
     return found
 
 
@@ -390,7 +388,6 @@ class PDLInterpreter:
         target_path = open_path_to(
             self._graph, instrument_name, network_configuration=self._currently_open
         )
-        target_sib = target_path[-1].name
 
         ops: list[Union[ShiftDR, GotoState]] = []
 
@@ -414,11 +411,8 @@ class PDLInterpreter:
 
         # Phase 2: shift the real payload, re-asserting the same (now-physical) select
         # state, with the target's own instrument segment now spliced into the chain.
-        target_instrument = _find_instrument(self._graph.chain, instrument_name)
-        is_write_target = (
-            target_instrument is not None
-            and target_instrument.direction is InstrumentDirection.WRITE
-        )
+        target = _find_instrument(self._graph.chain, instrument_name)
+        is_write_target = target is not None and target.direction is InstrumentDirection.WRITE
         payload = self._pending_writes.pop(instrument_name, None)
         if payload is None:
             payload = self._committed_writes.get(instrument_name, 0) if is_write_target else 0
@@ -431,16 +425,17 @@ class PDLInterpreter:
         pending_read = self._pending_reads.pop(instrument_name, None)
         len2 = layout_bit_length(self._graph, opened)
         bits2 = compose_bits(
-            self._graph, opened, opened, target_sib=target_sib, payload_value=payload
+            self._graph, opened, opened, target_instrument=instrument_name, payload_value=payload
         )
         tdo = mask = None
         if pending_read is not None:
             expected, low, high = pending_read
-            offset, width = _target_layout(self._graph, opened, target_sib)
+            offset, width = _target_layout(self._graph, opened, instrument_name)
             if low is None:  # whole-instrument iRead (no field given) -- Stage 5's original case
                 low, high = 0, width - 1
             expected_bits = compose_bits(
-                self._graph, opened, opened, target_sib=target_sib, payload_value=expected << low
+                self._graph, opened, opened,
+                target_instrument=instrument_name, payload_value=expected << low,
             )
             mask_bits = _read_mask_bits(len(expected_bits), offset, low, high)
             tdo = bits_to_int(list(reversed(expected_bits)))
