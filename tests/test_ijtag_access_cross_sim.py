@@ -462,3 +462,25 @@ def test_test_logic_reset_deselects_ijtag_access_for_always_on_writes(
         [0, 1] + [1, 1] + [1] + [0, 0] + [1] + [1, 0] + [0, 0] + [1, 1] + [0, 0]
     )
     assert run.committed[-1] == {"aon_top": 0, "aon_seg": 0, "aon_arm": 0}
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_a_random_walk_with_always_on_registers_matches_the_model_every_cycle(
+    seed, aon_inserted, fixtures_dir, iverilog_command, vvp_command
+):
+    """The random walk above, on the always-on network: on every TCK cycle the state,
+    instruction, strobes and TDO match the model, and so does every always-on WRITE register's
+    driven value, while IJTAG_ACCESS scans commit into them and scans under every other
+    instruction don't."""
+    walk = [(tms, tdi, 1, 1) for tms, tdi in _walk(seed, 600)]
+
+    run = _cross_simulate(
+        aon_inserted, [("raw", walk)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    loaded = {sample.tap[1] for sample in run.samples}
+    assert OPCODE_IJTAG_ACCESS in loaded and _BYPASS in loaded  # both kinds really ran
+    under_ijtag = [sample.tap for sample in run.samples if sample.tap[1] == OPCODE_IJTAG_ACCESS]
+    assert sum(tap[3] for tap in under_ijtag) > 50  # the network shifted ...
+    assert sum(tap[4] for tap in under_ijtag) >= 3  # ... and updated
+    assert len({row["aon_top"] for row in run.committed}) > 1  # ... committing into aon_top
