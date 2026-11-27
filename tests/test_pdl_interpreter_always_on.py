@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from warptap import pdl_interpreter
 from warptap.icl_model import (
     Alias,
     InstrumentDirection,
@@ -271,3 +272,135 @@ def test_an_always_on_target_in_a_segment_takes_the_payload(shape):
     assert net.committed() == {target: payload}
     net.apply(target, read=payload)
     assert net.reads() == [True] * (len(neighbors) + 1)
+
+
+# --- held values: a WRITE register whose cells commit gets its value back ----------------------
+
+
+def _everywhere() -> tuple:
+    """WRITE registers of every kind: SIB-gated (w), top-level always-on (ctl), a mux's leaf
+    arm (arm_w), always-on in the mux's other arm (arm_aon), and in hierarchy SIB sib_s's
+    segment a SIB-gated one (t) beside an always-on one (seg). READ registers beside them."""
+    return (
+        SibNode("sib_w", _write("w", 2)),
+        _write("ctl", 3),
+        ScanMuxNode("mux_m", select_width=2, arms=(
+            ScanArm(values=(1,), instrument=_write("arm_w", 2)),
+            ScanArm(values=(2,), nested=(_write("arm_aon", 2), SibNode("sib_q", _read("q", 1, 1)))),
+        )),
+        SibNode("sib_s", None, nested=(
+            SibNode("sib_t", _write("t", 2)),
+            _write("seg", 3),
+            SibNode("sib_u", _read("u", 2, 0b10)),
+        )),
+    )
+
+
+_CAPTURE = {"q": 1, "u": 0b10}  # _everywhere()'s READ registers
+_WIDTH = {"w": 2, "ctl": 3, "arm_w": 2, "arm_aon": 2, "t": 2, "seg": 3}  # and its WRITE ones
+
+
+def _apply_each(net: _Network, names: list, expected: dict, salt: int) -> None:
+    """Each of ``names`` in turn: a READ register read, a WRITE register written a value that
+    depends on ``salt`` and its place in ``names``, then read back. ``expected`` (every WRITE
+    register's value) follows the writes, and after every apply the model's committed values
+    must equal it."""
+    for i, name in enumerate(names):
+        if name in _CAPTURE:
+            net.apply(name, read=_CAPTURE[name])
+        else:
+            value = (5 * (salt + i) + 1) % (1 << _WIDTH[name])
+            net.apply(name, write=value)
+            expected[name] = value
+            assert net.committed() == expected, (salt, name)
+            net.apply(name, read=value)
+        assert net.committed() == expected, (salt, name)
+
+
+def test_a_top_level_write_register_keeps_its_value_through_other_targets():
+    """ctl's cells commit on the Update-DR of every network scan: other targets' opening
+    rounds and payload scans alike. Each gives ctl its committed value back, so however the
+    others are reached, written and read, ctl never changes, and neither does any other WRITE
+    register but the one written."""
+    net = _Network(_everywhere())
+    net.apply("ctl", write=0b101)
+    expected = dict.fromkeys(_WIDTH, 0)
+    expected["ctl"] = 0b101
+    others = ["w", "arm_w", "arm_aon", "q", "t", "seg", "u"]
+    for k in range(3):
+        _apply_each(net, others, expected, salt=k * len(others))
+    net.apply("ctl", read=0b101)
+    assert net.committed() == expected
+    assert net.reads() == [True] * (3 * len(others) + 1)
+
+
+def test_a_write_register_in_a_sibs_segment_keeps_its_value_through_targets_under_the_sib():
+    """seg's cells commit on every scan that keeps sib_s open: the rounds that open and close
+    sib_t and sib_u beside it, and every payload scan under sib_s. Each gives seg its value
+    back. A target outside sib_s closes it, an edge seg's cells don't commit on, and the round
+    that opens it again doesn't commit them either."""
+    net = _Network(_everywhere())
+    net.apply("seg", write=0b011)
+    expected = dict.fromkeys(_WIDTH, 0)
+    expected["seg"] = 0b011
+    for k in range(3):
+        _apply_each(net, ["t", "u", "t"], expected, salt=4 * k)
+        assert net.select_state()["sib_s"] == 1
+        _apply_each(net, ["arm_aon"], expected, salt=4 * k + 3)
+        assert net.select_state()["sib_s"] == 0
+    net.apply("seg", read=0b011)
+    assert net.committed() == expected
+    assert net.reads() == [True] * (3 * 4 + 1)
+
+
+def test_in_series_behind_one_sib_only_the_target_changes():
+    """Writing the middle one of four registers in series behind sib_h (three WRITE, one READ)
+    leaves the other two WRITE registers' values alone, and they read back after sib_h closes
+    and opens again."""
+    net = _Network((
+        SibNode("sib_h", None, nested=(
+            _write("s1", 2), _write("s2", 3), _read("s3", 2, 0b01), _write("s4", 1),
+        )),
+        SibNode("sib_x", _read("x", 1, 1)),
+    ))
+    net.apply("s1", write=0b10)
+    net.apply("s4", write=1)
+    assert net.committed() == {"s1": 0b10, "s2": 0, "s4": 1}
+    net.apply("s2", write=0b011)
+    assert net.committed() == {"s1": 0b10, "s2": 0b011, "s4": 1}
+    net.apply("x", read=1)  # closes sib_h
+    for name, value in (("s2", 0b011), ("s3", 0b01), ("s1", 0b10), ("s4", 1)):
+        net.apply(name, read=value)
+    assert net.committed() == {"s1": 0b10, "s2": 0b011, "s4": 1}
+    assert net.reads() == [True] * 5
+
+
+def _without_held(monkeypatch) -> None:
+    """The interpreter as it was before held values: every compose_bits call without held."""
+    compose_bits = pdl_interpreter.compose_bits
+
+    def compose_bits_without_held(*args, held=None, **kwargs):
+        return compose_bits(*args, **kwargs)
+
+    monkeypatch.setattr(pdl_interpreter, "compose_bits", compose_bits_without_held)
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["held", "without_held"])
+def test_a_target_in_a_sibs_segment_leaves_the_open_write_leaf_beside_it_alone(held, monkeypatch):
+    """After t (behind sib_t, in sib_s's segment) is written, every SIB on the path to aon,
+    directly in sib_s's segment, is open already: aon's apply has no opening round, so nothing
+    closes sib_t, and its one scan passes through t with sib_t staying open, which commits
+    t's cells. Held gives t its value back. Without held (the interpreter before held values)
+    the scan commits 0 into t, and reading t back fails."""
+    if not held:
+        _without_held(monkeypatch)
+    net = _Network((
+        SibNode("sib_s", None, nested=(SibNode("sib_t", _write("t", 3)), _read("aon", 2, 0b01))),
+        SibNode("sib_b", _read("b", 1, 1)),
+    ))
+    assert len(net.apply("t", write=0b110)) == 3
+    assert len(net.apply("aon", read=0b01)) == 1
+    assert net.select_state() == {"sib_s": 1, "sib_t": 1, "sib_b": 0}
+    assert net.committed() == {"t": 0b110 if held else 0}
+    net.apply("t", read=0b110)
+    assert net.reads() == [True, held]

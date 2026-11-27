@@ -393,7 +393,9 @@ class PDLInterpreter:
         # Phase 1: one round per stage_open_sequence entry. Each round asserts exactly that
         # round's open_after select bits; every other SIB (including whatever a prior
         # iApply left open, on round 1) is driven closed. Sized against `prior_open` -- the
-        # network's actual physical state entering that round.
+        # network's actual physical state entering that round. A WRITE register whose cells
+        # commit in a round gets its committed value back (held), as it stood before this
+        # apply; the target's included.
         prior_open = self._currently_open
         target_open = {step.name: step.value for step in target_path}
         # A top-level always-on target's path is empty: nothing to open, so no round, and
@@ -406,7 +408,7 @@ class PDLInterpreter:
         )
         for open_after in rounds:
             len1 = layout_bit_length(self._graph, prior_open)
-            bits1 = compose_bits(self._graph, prior_open, open_after, target_sib=None, payload_value=0)
+            bits1 = compose_bits(self._graph, prior_open, open_after, held=self._committed_writes)
             ops.append(GotoState(TapState.SHIFT_DR))
             ops.append(ShiftDR(len1, tdi=bits_to_int(list(reversed(bits1)))))
             ops.append(GotoState(TapState.RUN_TEST_IDLE))
@@ -415,7 +417,8 @@ class PDLInterpreter:
         self._currently_open = opened
 
         # Phase 2: shift the real payload, re-asserting the same (now-physical) select
-        # state, with the target's own instrument segment now spliced into the chain.
+        # state, with the target's own instrument segment now spliced into the chain. Every
+        # other WRITE register on the path commits too, and gets its held value.
         target = _find_instrument(self._graph.chain, instrument_name)
         is_write_target = target is not None and target.direction is InstrumentDirection.WRITE
         payload = self._pending_writes.pop(instrument_name, None)
@@ -430,7 +433,8 @@ class PDLInterpreter:
         pending_read = self._pending_reads.pop(instrument_name, None)
         len2 = layout_bit_length(self._graph, opened)
         bits2 = compose_bits(
-            self._graph, opened, opened, target_instrument=instrument_name, payload_value=payload
+            self._graph, opened, opened,
+            target_instrument=instrument_name, payload_value=payload, held=self._committed_writes,
         )
         tdo = mask = None
         if pending_read is not None:
