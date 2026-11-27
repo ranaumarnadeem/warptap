@@ -570,14 +570,17 @@ def test_held_changes_nothing_without_write_instruments_or_when_empty():
 
 
 # The held rule against the Python model, whose WRITE commits mirror sib_cell.v's
-# nested_select and scan_mux_cell.v's arm_select. SIB-gated and arm-gated leaves only (the
-# model has no always-on slots yet), and the mux at the TDO end of the top-level chain.
+# nested_select and scan_mux_cell.v's arm_select: SIB-gated and arm-gated leaves, and
+# always-on registers at the top level, in a SIB's segment and in an arm's nested chain, with
+# slots after the mux on the TDO side.
 
 
 def _model_open_map(chain, states) -> dict:
     """The model's select state as an open map: every SIB whose po is set, every mux's value."""
     opened = {}
     for node, state in zip(chain, states):
+        if isinstance(node, InstrumentNode):  # always on: no select state
+            continue
         if isinstance(node, ScanMuxNode):
             opened[node.mux_name] = sum(b << k for k, b in enumerate(state.po))
             for arm, arm_state in zip(node.arms, state.arms):
@@ -592,9 +595,14 @@ def _model_open_map(chain, states) -> dict:
 
 
 def _model_committed(chain, states) -> dict:
-    """Each WRITE leaf's committed value in the model."""
+    """Each WRITE register's committed value in the model: SIB-gated and arm-gated leaves and
+    always-on registers."""
     values = {}
     for node, state in zip(chain, states):
+        if isinstance(node, InstrumentNode):
+            if node.direction is InstrumentDirection.WRITE:
+                values[node.name] = sum(b << k for k, b in enumerate(state.inst_po))
+            continue
         if isinstance(node, ScanMuxNode):
             owners = list(zip(node.arms, state.arms))
         else:
@@ -619,29 +627,40 @@ def _model_round(model: SibNetworkRegister, bits: list) -> None:
 
 def test_held_values_land_exactly_where_the_models_write_gates_commit():
     """A seeded random walk of rounds, each composed from the model's own select state with
-    held set to the model's committed values and a random target: no non-target WRITE leaf
-    ever changes, and wherever a held value lands, a different held value there is what the
-    leaf commits. So held is applied exactly where the model commits."""
+    held set to the model's committed values and a random target: no non-target WRITE
+    register ever changes, and wherever a held value lands, a different held value there is
+    what the register commits. So held is applied exactly where the model commits."""
     graph = PhysicalGraph(chain=(
         SibNode("sib_w", _write("w_top", width=2)),
-        SibNode("sib_h", None, nested=(
-            SibNode("sib_x", _write("w_deep", width=3)),
-            SibNode("sib_r", _instrument("r", width=1)),
-        )),
         ScanMuxNode("mux_m", select_width=2, arms=(
             ScanArm(values=(1,), instrument=_write("w_arm", width=2)),
             ScanArm(values=(2,), instrument=_instrument("r_arm", width=1)),
+            ScanArm(values=(3,), nested=(
+                _write("a_arm", width=2),
+                SibNode("sib_q", _write("w_q", width=1)),
+            )),
+        )),
+        _write("a_top", width=2),
+        SibNode("sib_h", None, nested=(
+            SibNode("sib_x", _write("w_deep", width=3)),
+            _write("a_seg", width=3),
+            SibNode("sib_r", _instrument("r", width=1)),
         )),
     ))
-    widths = {"w_top": 2, "w_deep": 3, "w_arm": 2}
+    widths = {"w_top": 2, "w_deep": 3, "w_arm": 2, "w_q": 1, "a_top": 2, "a_seg": 3, "a_arm": 2}
     rng = random.Random(1687)
     model = SibNetworkRegister(graph)
     model.reset()
     landed = 0
+    landed_by = dict.fromkeys(widths, 0)
     for _ in range(300):
         open_now = _model_open_map(graph.chain, model._slots)
         held = _model_committed(graph.chain, model._slots)
-        open_after = {name: 1 for name in ("sib_w", "sib_h", "sib_x", "sib_r") if rng.random() < 0.6}
+        open_after = {
+            name: 1
+            for name in ("sib_w", "sib_h", "sib_x", "sib_r", "sib_q")
+            if rng.random() < 0.6
+        }
         if (mux_value := rng.randrange(4)):
             open_after["mux_m"] = mux_value
         target = rng.choice([None, *widths])
@@ -661,6 +680,7 @@ def test_held_values_land_exactly_where_the_models_write_gates_commit():
             probe_bits = compose({**held, name: other})
             if probe_bits != bits:
                 landed += 1
+                landed_by[name] += 1
                 probe = copy.deepcopy(model)
                 _model_round(probe, probe_bits)
                 assert _model_committed(graph.chain, probe._slots)[name] == other
@@ -671,4 +691,7 @@ def test_held_values_land_exactly_where_the_models_write_gates_commit():
         }
         if target:
             assert after[target] in (held[target], payload)
-    assert landed > 50  # the walk keeps WRITE leaves live and committing, not just closed
+    assert landed > 50  # the walk keeps WRITE registers live and committing, not just closed
+    # Every WRITE register, the always-on ones included, gets its held value back on several
+    # rounds.
+    assert min(landed_by.values()) >= 10, landed_by
