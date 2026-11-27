@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from warptap.icl_model import (
+    Alias,
     InstrumentDirection,
     InstrumentNode,
     ModuleInstance,
@@ -132,6 +133,87 @@ class _Network:
 
     def select_state(self) -> dict:
         return _select_state(self.graph.chain, self.reg._slots)
+
+
+# --- a top-level always-on target ---------------------------------------------------------------
+
+
+def test_a_top_level_write_target_on_a_cold_start_needs_no_opening_round():
+    """Nothing gates a top-level always-on register, so the first apply is one scan through
+    the closed network: sib_a's bit, ctl's three, sib_b's bit. The payload commits and reads
+    back, and nothing opens."""
+    net = _Network((
+        SibNode("sib_a", _read("a", 2, 0b10)),
+        _write("ctl", 3),
+        SibNode("sib_b", _write("b", 2)),
+    ))
+    assert [scan.bits for scan in net.apply("ctl", write=0b110)] == [1 + 3 + 1]
+    assert net.committed() == {"ctl": 0b110, "b": 0}
+    assert [scan.bits for scan in net.apply("ctl", read=0b110)] == [1 + 3 + 1]
+    assert net.reads() == [True]
+    assert net.select_state() == {"sib_a": 0, "sib_b": 0}
+
+
+def test_a_top_level_read_register_reads_its_capture_value():
+    """At the head and at the tail of the chain, with every SIB closed and then with sib_a
+    left open between them, each in one scan. A read expecting head's value bit-reversed
+    fails."""
+    net = _Network((
+        _read("head", 3, 0b011),
+        SibNode("sib_a", _read("a", 2, 0b01)),
+        _read("tail", 2, 0b10),
+    ))
+    assert len(net.apply("head", read=0b011)) == 1
+    assert len(net.apply("tail", read=0b10)) == 1
+    assert len(net.apply("a", read=0b01)) == 2
+    assert len(net.apply("tail", read=0b10)) == 1
+    assert len(net.apply("head", read=0b011)) == 1
+    assert len(net.apply("head", read=0b110)) == 1
+    assert net.reads() == [True, True, True, True, True, False]
+    assert net.select_state() == {"sib_a": 1}
+
+
+def test_a_top_level_target_after_a_selected_mux_scans_through_its_arm():
+    """mux_a stays on the arm the previous apply selected, so the always-on registers' scans
+    pass through m1's content and mux_a's select register first."""
+    net = _Network((
+        ScanMuxNode("mux_a", select_width=2, arms=(
+            ScanArm(values=(1,), instrument=_read("m1", 3, 0b011)),
+            ScanArm(values=(2,), instrument=_read("m2", 2, 0b10)),
+        )),
+        _write("aon_w", 2),
+        _read("aon_r", 2, 0b01),
+        SibNode("sib_after", _read("after", 2, 0b10)),
+    ))
+    net.apply("m1", read=0b011)
+    assert [scan.bits for scan in net.apply("aon_w", write=0b10)] == [3 + 2 + 2 + 2 + 1]
+    assert net.committed() == {"aon_w": 0b10}
+    net.apply("aon_w", read=0b10)
+    net.apply("aon_r", read=0b01)
+    assert net.select_state() == {"mux_a": 1, "sib_after": 0}
+    net.apply("after", read=0b10)
+    assert net.reads() == [True] * 4
+
+
+def test_fields_of_top_level_always_on_registers():
+    """iWrite with field= merges into the WRITE register's committed value, and iRead with
+    field= checks only that field, of a WRITE register and of a READ one. A read expecting the
+    wrong value of a field fails."""
+    net = _Network((
+        _write("ctl", 4, aliases=(Alias("lo", 0, 1), Alias("hi", 2, 3))),
+        SibNode("sib_a", _read("a", 1, 1)),
+        _read("stat", 4, 0b1001, aliases=(Alias("flag", 0, 0), Alias("code", 1, 3))),
+    ))
+    net.apply("ctl", write=0b10, field="lo")
+    assert net.committed() == {"ctl": 0b0010}
+    net.apply("ctl", write=0b11, field="hi")  # a fresh apply: lo keeps its committed value
+    assert net.committed() == {"ctl": 0b1110}
+    net.apply("ctl", read=0b11, field="hi")
+    net.apply("ctl", read=0b10, field="lo")
+    net.apply("ctl", read=0b01, field="lo")
+    net.apply("stat", read=0b100, field="code")
+    net.apply("stat", read=1, field="flag")
+    assert net.reads() == [True, True, False, True, True]
 
 
 # --- an always-on target inside a segment ------------------------------------------------------

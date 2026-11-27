@@ -201,12 +201,11 @@ class PDLInterpreter:
         # (expected, low_bit, high_bit) -- (low_bit, high_bit) = (None, None) means "whole
         # instrument," resolved against the target's real width in iApply itself.
         self._pending_reads: dict[str, tuple[int, Optional[int], Optional[int]]] = {}
-        # dict[str, int] once any iApply has run (sib_retarget.stage_open_sequence always
-        # returns dict[str, int] rounds, even for a pure-SibNode network -- implicit value 1)
-        # -- kept as the empty frozenset literal only for its own falsy/empty-collection
-        # convenience before the first iApply, since layout_bit_length/compose_bits/
-        # _target_layout all accept either shape transparently either way.
-        self._currently_open: frozenset[str] = frozenset()
+        # What the network's SIBs and muxes hold as this interpreter last left them: each open
+        # SIB -> 1, each mux -> its value (the form stage_open_sequence's rounds take). Empty
+        # is all closed, the state after a reset. A dict from the start: an apply with no
+        # phase-1 round hands it to _target_layout as it is.
+        self._currently_open: dict[str, int] = {}
         self.program: list[Union[ShiftDR, GotoState, Runtest, PulsePin]] = []
         self.history: list[PdlStatement] = []
 
@@ -397,9 +396,15 @@ class PDLInterpreter:
         # network's actual physical state entering that round.
         prior_open = self._currently_open
         target_open = {step.name: step.value for step in target_path}
-        for open_after in stage_open_sequence(
-            self._graph, target_open, currently_open=self._currently_open
-        ):
+        # A top-level always-on target's path is empty: nothing to open, so no round, and
+        # whatever is open stays open. (stage_open_sequence answers an empty target with one
+        # all-closed round.)
+        rounds = (
+            stage_open_sequence(self._graph, target_open, currently_open=self._currently_open)
+            if target_open
+            else []
+        )
+        for open_after in rounds:
             len1 = layout_bit_length(self._graph, prior_open)
             bits1 = compose_bits(self._graph, prior_open, open_after, target_sib=None, payload_value=0)
             ops.append(GotoState(TapState.SHIFT_DR))
