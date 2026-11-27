@@ -440,7 +440,8 @@ def _live_instruments(
 
 
 def _recaptured(chain: tuple, capture_of: Mapping[str, int]) -> tuple:
-    """``chain`` with each instrument named in ``capture_of`` capturing that value."""
+    """``chain`` with each instrument named in ``capture_of`` capturing that value, an
+    always-on one included."""
 
     def instrument(ins: Optional[InstrumentNode]) -> Optional[InstrumentNode]:
         if ins is not None and ins.name in capture_of:
@@ -449,7 +450,9 @@ def _recaptured(chain: tuple, capture_of: Mapping[str, int]) -> tuple:
 
     slots: list = []
     for slot in chain:
-        if isinstance(slot, ScanMuxNode):
+        if isinstance(slot, InstrumentNode):  # always on
+            slots.append(instrument(slot))
+        elif isinstance(slot, ScanMuxNode):
             arms = tuple(
                 arm._replace(
                     instrument=instrument(arm.instrument),
@@ -469,9 +472,12 @@ def _recaptured(chain: tuple, capture_of: Mapping[str, int]) -> tuple:
 
 
 def _probe_targets(chain: tuple) -> list[tuple[str, Union[frozenset, dict]]]:
-    """(name, open-set) for every SIB and every ScanMux arm, depth first."""
+    """(name, open-set) for every SIB and every ScanMux arm, depth first. An always-on
+    register has none: it is on the path in every probe that has its segment live."""
     targets: list[tuple[str, Union[frozenset, dict]]] = []
     for slot in chain:
+        if isinstance(slot, InstrumentNode):  # always on
+            continue
         if isinstance(slot, ScanMuxNode):
             for arm in slot.arms:
                 value = arm.values[0]
@@ -500,8 +506,9 @@ def _opened(graph: PhysicalGraph, target: Union[frozenset, dict]) -> dict:
 
 def _close_all(graph: PhysicalGraph, opened: Union[frozenset, dict]) -> list[_IrOp]:
     """One DR scan, under the network's instruction, that closes every SIB (and bypasses every
-    mux) open in ``opened``, content fed 0. A WRITE instrument doesn't commit on its SIB's
-    closing edge."""
+    mux) open in ``opened``, content fed 0. A WRITE register behind a SIB or an arm, or in the
+    segment of one, doesn't commit on the edge that closes it. A top-level always-on WRITE
+    register commits that 0, as it does on every network scan."""
     if not opened:
         return []
     bits = compose_bits(graph, opened, {}, target_sib=None, payload_value=0)
@@ -704,7 +711,11 @@ def _integrity_tests(
 
         writes = [i for i in instruments.values() if i.direction is InstrumentDirection.WRITE]
         if write_readback and writes:
-            pdl = PDLInterpreter(graph, root)  # starts from the all-closed network
+            # The interpreter starts from an all-closed network with every WRITE register 0.
+            # network_hold, or the close scan below, leaves it all closed, and the tests before
+            # commit nothing but 0: their scans feed 0 into all the content on their path, so
+            # an always-on WRITE register that commits on them commits 0.
+            pdl = PDLInterpreter(graph, root)
             closing = _close_all(graph, opened)
             for ins in writes:
                 start = len(pdl.program)

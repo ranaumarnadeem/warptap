@@ -1,13 +1,15 @@
 """Pure-Python tests for warptap.tap_integrity: the program's structure, the TDO it expects
-of the TAP's own registers, live-instrument masking, JSON round-tripping and check_integrity.
-Real RTL runs the same programs in test_tap_integrity_cross_sim.py."""
+of the TAP's own registers, live-instrument masking, always-on registers, JSON round-tripping
+and check_integrity. Real RTL runs the same programs in test_tap_integrity_cross_sim.py."""
 
 from __future__ import annotations
 
 import json
+from typing import Mapping, Optional
 
 import pytest
 
+from warptap import tap_integrity
 from warptap.icl_model import (
     InstrumentDirection,
     InstrumentNode,
@@ -15,8 +17,11 @@ from warptap.icl_model import (
     PhysicalGraph,
     ScanArm,
     ScanMuxNode,
+    SibNode,
     SignalBinding,
+    iter_instruments,
 )
+from warptap.sib_model import SibNetworkRegister
 from warptap.sib_overshift import build_overshift_ops, default_sentinel_pattern, expected_probe_tdo
 from warptap.sib_plan import HierarchySpec, InstrumentSpec, build_sib_plan
 from warptap.tap_integrity import (
@@ -30,12 +35,13 @@ from warptap.tap_integrity import (
     select_instruction,
 )
 from warptap.tap_fsm import TapState, next_state
-from warptap.tap_ir import ShiftIR, bits_from_int
+from warptap.tap_ir import ShiftDR, ShiftIR, bits_from_int
 from warptap.tap_model import (
     CAPTURE_IR_PATTERN,
     IDCODE_VALUE,
     OPCODE_EXTEST,
     OPCODE_IJTAG_ACCESS,
+    Instruction,
 )
 
 MARGIN = 4
@@ -471,3 +477,244 @@ def test_an_ijtag_access_program_round_trips_through_json_and_says_so():
 def test_tap_config_refuses_an_opcode_no_tap_can_give_ijtag_access(opcode):
     with pytest.raises(TapIntegrityError, match="IJTAG_ACCESS opcode"):
         TapConfig(ijtag_access_opcode=opcode)
+
+
+# --- always-on registers ------------------------------------------------------------------------
+
+
+def _always_on_graph(
+    captures: Optional[Mapping[str, int]] = None, signals: frozenset = frozenset()
+) -> PhysicalGraph:
+    """Always-on registers (bare InstrumentNodes in a chain) in every kind of segment: a READ
+    one at the head of the top-level chain and a WRITE and a READ one at its tail; a READ and
+    a WRITE one beside SIB sib_x in sib_h's segment; a READ one beside SIB sib_y in mux_m arm
+    1's nested chain, and a WRITE and a READ one in series in arm 2's. ``captures`` overrides
+    READ capture values; the READ registers named in ``signals`` are bound to a design
+    signal."""
+    captures = captures or {}
+
+    def read(name: str, width: int, value: int) -> InstrumentNode:
+        bound = tuple(SignalBinding("status_out", k) for k in range(width))
+        return InstrumentNode(
+            name, width, captures.get(name, value), signal_bits=bound if name in signals else ()
+        )
+
+    def write(name: str, width: int) -> InstrumentNode:
+        return InstrumentNode(name, width, 0, InstrumentDirection.WRITE)
+
+    return PhysicalGraph(chain=(
+        read("head", 3, 0b011),
+        SibNode("sib_h", None, nested=(
+            SibNode("sib_x", read("x", 1, 1)), read("seg", 2, 0b01), write("seg_w", 2),
+        )),
+        ScanMuxNode("mux_m", select_width=2, arms=(
+            ScanArm(values=(1,), nested=(
+                read("arm_r", 2, 0b10), SibNode("sib_y", read("y", 1, 0)),
+            )),
+            ScanArm(values=(2,), nested=(write("arm_w", 3), read("arm_r2", 1, 1))),
+        )),
+        write("top_w", 2),
+        read("tail", 2, 0b10),
+    ))
+
+
+def _always_on_program(graph: PhysicalGraph, **kwargs) -> IntegrityProgram:
+    root = ModuleInstance(
+        "top", children=tuple(ModuleInstance(i.name) for i in iter_instruments(graph.chain))
+    )
+    kwargs.setdefault("margin", MARGIN)
+    return build_integrity_program(graph, root, **kwargs)
+
+
+def _instrument(graph: PhysicalGraph, name: str) -> InstrumentNode:
+    return next(i for i in iter_instruments(graph.chain) if i.name == name)
+
+
+def test_always_on_registers_get_no_probe_of_their_own():
+    """Only the SIBs and the mux arms are probed. Each always-on WRITE register is written and
+    read back, wherever it sits."""
+    names = [t.name for t in _always_on_program(_always_on_graph()).tests]
+    assert names[names.index("network_closed") :] == [
+        "network_closed",
+        "open_sib_h", "open_sib_x", "open_mux_m_1", "open_sib_y", "open_mux_m_2", "open_all",
+        "extest", "sample_preload", "network_hold",
+        "write_readback_seg_w", "write_readback_arm_w", "write_readback_top_w",
+        "tms_reset",
+    ]
+
+
+def test_network_closed_shifts_the_top_level_always_on_registers_out():
+    """With every SIB closed the network is its top-level always-on registers and SIB bits.
+    Each of the probe's two scans shows tail's capture (0b01), w's last commit (0), sib_a's
+    bit, then head's capture (0b011), each register last bit first; the second scan then
+    shows the sentinel after them."""
+    graph = PhysicalGraph(chain=(
+        InstrumentNode("head", 3, 0b011),
+        SibNode("sib_a", InstrumentNode("a", 2, 0b10)),
+        InstrumentNode("w", 2, 0, InstrumentDirection.WRITE),
+        InstrumentNode("tail", 2, 0b01),
+    ))
+    program = _always_on_program(graph)
+    bits = _shifted(program, "network_closed")[4:]  # after the IR load
+    closed = [0, 1] + [0, 0] + [0] + [0, 1, 1]
+    assert bits == closed + closed + _sentinel(MARGIN)
+    assert all(c.care for c in program.cycles if c.shift)
+
+
+_NETWORK_TESTS = {
+    "network_closed",
+    "open_sib_h", "open_sib_x", "open_mux_m_1", "open_sib_y", "open_mux_m_2", "open_all",
+    "network_hold", "write_readback_seg_w", "write_readback_arm_w", "write_readback_top_w",
+}
+
+# The tests in which a READ register's captured bits reach TDO: those with a scan that
+# captures while the register's segment is live. A top-level register is in every network
+# scan. One in a segment is in the probes that open it, in the close scan that starts the probe
+# after each, in network_hold if the last probe leaves it open (sib_h: open_all does), and in
+# the write_readback scans through it: seg_w's, and arm_w's first, which starts with sib_h
+# still open from seg_w's and closes it while it selects arm 2; top_w's applies need nothing
+# opened, so they scan through what arm_w's left open, arm 2.
+_REACHES_TDO = {
+    "head": _NETWORK_TESTS,
+    "tail": _NETWORK_TESTS,
+    "seg": {
+        "open_sib_h", "open_sib_x", "open_mux_m_1", "open_all", "network_hold",
+        "write_readback_seg_w", "write_readback_arm_w",
+    },
+    "arm_r": {"open_mux_m_1", "open_sib_y", "open_mux_m_2"},
+    "arm_r2": {"open_mux_m_2", "open_all", "write_readback_arm_w", "write_readback_top_w"},
+}
+
+
+@pytest.mark.parametrize("name", list(_REACHES_TDO))
+def test_an_always_on_register_is_compared_wherever_its_segment_is_live(name):
+    """Flipping every bit of a READ register's capture value flips TDO in exactly the tests
+    that scan through its segment, on care bits only. Made live, the register masks those
+    same bits and no others."""
+    graph = _always_on_graph()
+    ins = _instrument(graph, name)
+    program = _always_on_program(graph)
+    flipped = _always_on_program(
+        _always_on_graph({name: ins.capture_value ^ ((1 << ins.width) - 1)})
+    )
+    changed = [
+        i for i, (a, b) in enumerate(zip(program.cycles, flipped.cycles)) if a.tdo != b.tdo
+    ]
+    assert {program.cycles[i].test for i in changed} == _REACHES_TDO[name]
+    assert all(program.cycles[i].care and flipped.cycles[i].care for i in changed)
+    live = _always_on_program(graph, live=[name])
+    assert [i for i, c in enumerate(live.cycles) if c.shift and not c.care] == changed
+
+
+def test_an_always_on_register_on_a_design_signal_is_live_until_pinned():
+    """Bound to a design signal, seg is live by default and masks what live=["seg"] masks.
+    live_values pins it: the program is then the one for a stub capturing that value, every
+    bit compared."""
+    bound = _always_on_graph(signals=frozenset({"seg"}))
+    masked = [i for i, c in enumerate(_always_on_program(bound).cycles) if c.shift and not c.care]
+    stub_live = _always_on_program(_always_on_graph(), live=["seg"])
+    assert masked
+    assert masked == [i for i, c in enumerate(stub_live.cycles) if c.shift and not c.care]
+    pinned = _always_on_program(bound, live_values={"seg": 0b10})
+    assert all(c.care for c in pinned.cycles if c.shift)
+    assert pinned.cycles == _always_on_program(_always_on_graph({"seg": 0b10})).cycles
+
+
+@pytest.mark.parametrize(
+    ("name", "opening_rounds"),
+    [("seg_w", 1), ("arm_w", 1), ("top_w", 0)],
+    ids=["in_a_sib_segment", "in_a_mux_arm", "top_level"],
+)
+def test_write_readback_writes_and_reads_back_an_always_on_register(name, opening_rounds):
+    """P (bit 0 set, every other bit after it), ~P, then 0, each written and read back over
+    the register's bits; the program checks every read against the model. The first apply
+    opens the register's segment (sib_h; mux_m on arm 2), which takes one round, and a
+    top-level register needs nothing opened; after that each apply is one scan."""
+    graph = _always_on_graph()
+    width = _instrument(graph, name).width
+    test = next(t for t in _always_on_program(graph).tests if t.name == f"write_readback_{name}")
+    scans = [op for op in test.ops if isinstance(op, ShiftDR)]
+    assert len(scans) == opening_rounds + 6
+
+    def read_back(op: ShiftDR) -> int:
+        """The expected value of the read's masked bits, TDO side (the register's last bit)
+        first."""
+        bits = [(op.tdo >> k) & 1 for k in range(op.bits) if (op.mask >> k) & 1]
+        assert len(bits) == width
+        return sum(b << (width - 1 - j) for j, b in enumerate(bits))
+
+    pattern = sum(1 << k for k in range(0, width, 2))
+    reads = [read_back(op) for op in scans if op.mask]
+    assert reads == [pattern, pattern ^ ((1 << width) - 1), 0]
+
+
+def _model_state(chain: tuple, states: list) -> tuple[dict, dict]:
+    """(select state, WRITE values) of a model: each SIB's po and each mux's value by name,
+    each WRITE register's committed value by instrument name."""
+    select: dict = {}
+    writes: dict = {}
+
+    def value(bits: list) -> int:
+        return sum(b << k for k, b in enumerate(bits))
+
+    for node, state in zip(chain, states):
+        if isinstance(node, InstrumentNode):
+            if node.direction is InstrumentDirection.WRITE:
+                writes[node.name] = value(state.inst_po)
+            continue
+        if isinstance(node, ScanMuxNode):
+            select[node.mux_name] = value(state.po)
+            owners = list(zip(node.arms, state.arms))
+        else:
+            select[node.sib_name] = state.sib_po
+            owners = [(node, state)]
+        for owner, owner_state in owners:
+            if owner.nested:
+                nested_select, nested_writes = _model_state(owner.nested, owner_state.children)
+                select.update(nested_select)
+                writes.update(nested_writes)
+            elif owner.instrument.direction is InstrumentDirection.WRITE:
+                writes[owner.instrument.name] = value(owner_state.inst_po)
+    return select, writes
+
+
+def _states_after_updates(program: IntegrityProgram, graph: PhysicalGraph, tap: TapConfig):
+    """``program``'s cycles replayed on a fresh model, registered as build_integrity_program
+    registers its own: (test, select state, WRITE values) after every Update-DR."""
+    model = tap.model()
+    network = SibNetworkRegister(graph)
+    model.register_data_register(model.network_instruction, network)
+    if tap.ijtag_access_opcode is None:
+        tail = tap_integrity._NetworkTail(network)
+        model.register_data_register(Instruction.SAMPLE_PRELOAD, tail)
+    states = []
+    for cycle in program.cycles:
+        if not cycle.trst_n:
+            model.reset()
+            network.reset()
+            continue
+        updating = model.state is TapState.UPDATE_DR
+        model.tick(cycle.tms, cycle.tdi)
+        if updating:
+            states.append((cycle.test, *_model_state(graph.chain, network._slots)))
+    return states
+
+
+@pytest.mark.parametrize("network_hold", [True, False], ids=["network_hold", "without"])
+@pytest.mark.parametrize("tap", [_IJTAG_ACCESS, _EXTEST], ids=["ijtag", "extest"])
+def test_write_readback_starts_from_the_state_its_interpreter_assumes(tap, network_hold):
+    """PDLInterpreter starts from an all-closed network with every WRITE register 0. On the
+    model, every Update-DR before write_readback leaves every WRITE register 0 (top_w commits
+    on each of them, seg_w and arm_w on those that keep their segment live), and the network
+    is all closed when the interpreter's first scan starts: after network_hold, or without it
+    after the close scan the first write_readback test starts with."""
+    graph = _always_on_graph()
+    program = _always_on_program(graph, tap=tap, network_hold=network_hold)
+    states = _states_after_updates(program, graph, tap)
+    first = next(i for i, (test, *_rest) in enumerate(states) if test.startswith("write_"))
+    if not network_hold:
+        first += 1  # the close scan
+    assert states[first - 1][0] == ("network_hold" if network_hold else "write_readback_seg_w")
+    for test, _select, writes in states[:first]:
+        assert writes == {"seg_w": 0, "arm_w": 0, "top_w": 0}, test
+    assert not any(states[first - 1][1].values())
