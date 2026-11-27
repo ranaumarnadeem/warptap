@@ -135,8 +135,9 @@ EXPECTED = {
 """Network directory under ``ICL/`` -> what ``import_icl`` does with it."""
 
 SLOW = {"Advanced/FlexScan", "Advanced/NE1200P430", "Advanced/NE600P150", "Classic/t512505"}
-"""The networks whose import takes more than a minute: 2 to 6 minutes each on a loaded 10-core
-machine, against 40 seconds at most for any other."""
+"""The networks whose import takes more than a minute: 2 to 8 minutes each on a loaded 10-core
+machine (``NE1200P430``, with its round trip, the longest), against under a minute for any
+other."""
 
 
 def _corpus_dir() -> Path:
