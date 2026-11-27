@@ -1,0 +1,410 @@
+"""RTL/Python cross-simulation of always-on scan registers: a bare InstrumentNode in a chain, in
+the scan path whenever its segment is, with no select bit. ``sib_insert`` builds one as plain
+instrument cells, ``warptap_aon_<name>_inst_<k>``; a WRITE one's update latch is gated by its
+segment's commit gate (``warptap_ijtag_select`` at the top level, the enclosing SIB's
+``nested_select``, the enclosing arm's ``arm_select[k]``), a READ one captures ungated.
+
+The design is ``tests/fixtures/control_bus.v``. Every WRITE instrument drives bits of its 16-bit
+``ctrl_in``, and ``tb_control_bus.v`` prints, on every TCK cycle, what they drive
+(``ctrl_seen``) beside the TAP state, the instruction, the DR strobes and TDO. The
+cross-simulations play a PDLInterpreter program, after the IJTAG_ACCESS preamble, on the
+inserted RTL and, cycle by cycle, on TapModel + SibNetworkRegister (:func:`_cross_simulate`).
+On every cycle the two must agree on all of those and on each WRITE register's committed value,
+the RTL's read off ``ctrl_seen``, so after every Update-DR too. Checking only at the end would
+miss a lost held value: a register that commits 0 in an opening round and gets its value back
+in the next scan ends with the right value, but drives a glitch onto its signal between the two
+scans. Reads go through ``pdl_verify.check_reads`` on the RTL's TDO. READ registers are fixed
+stubs.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import NamedTuple, Optional
+
+import pytest
+from tdo_trace import model_tdo, tdo_bit
+
+from warptap.icl_model import (
+    InstrumentDirection,
+    InstrumentNode,
+    ModuleInstance,
+    PhysicalGraph,
+    ScanArm,
+    ScanMuxNode,
+    SibNode,
+    SignalBinding,
+    iter_instruments,
+    validate_physical_graph,
+)
+from warptap.netlist import Netlist
+from warptap.pdl_interpreter import PDLInterpreter
+from warptap.pdl_verify import check_reads
+from warptap.sib_insert import insert_sib_network
+from warptap.sib_model import SibNetworkRegister
+from warptap.sim_io import run_verilog_testbench
+from warptap.tap_fsm import TapState
+from warptap.tap_ir import GotoState, ShiftIR, bits_to_int
+from warptap.tap_ir_play import shift_op_ranges, to_cycles
+from warptap.tap_model import OPCODE_IJTAG_ACCESS, TapModel
+from warptap.yosys_io import ingest, write_verilog_from_json
+
+IR_WIDTH = 4
+_TOP = "control_bus"
+_BUS = "ctrl_in"  # what the WRITE instruments drive; tb_control_bus.v prints it as ctrl_seen
+_RESET_LEAD_IN = [(0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 1, 1)]  # tms, tdi, trst_n, rst_n
+_IDLE = (0, 0, 1, 1)
+
+
+def _select() -> list:
+    """Load IJTAG_ACCESS, the instruction that selects the network of a TAP inserted with the
+    defaults."""
+    return [
+        GotoState(TapState.SHIFT_IR),
+        ShiftIR(IR_WIDTH, tdi=OPCODE_IJTAG_ACCESS),
+        GotoState(TapState.RUN_TEST_IDLE),
+    ]
+
+
+def _write(name: str, *bits: int) -> InstrumentNode:
+    """A WRITE instrument whose bit k drives ``ctrl_in[bits[k]]``."""
+    return InstrumentNode(
+        name=name, width=len(bits), capture_value=0, direction=InstrumentDirection.WRITE,
+        signal_bits=tuple(SignalBinding(_BUS, bit) for bit in bits),
+    )
+
+
+def _read(name: str, width: int, capture_value: int, **fields) -> InstrumentNode:
+    """A READ instrument: a stub that captures ``capture_value``, unless ``fields`` binds it to
+    a signal, whose value at each capture ``capture_value`` then has to predict."""
+    return InstrumentNode(name=name, width=width, capture_value=capture_value, **fields)
+
+
+class _Design(NamedTuple):
+    graph: PhysicalGraph
+    root: ModuleInstance
+    verilog: str
+
+
+def _insert(fixtures_dir, yosys_command, chain, **options) -> _Design:
+    """control_bus.v with a network of ``chain`` inserted (``options`` go to
+    insert_sib_network), and the instance tree a PDLInterpreter addresses it with."""
+    graph = PhysicalGraph(chain=tuple(chain))
+    validate_physical_graph(graph)
+    root = ModuleInstance(
+        _TOP, children=tuple(ModuleInstance(i.name) for i in iter_instruments(graph.chain))
+    )
+    raw = ingest([fixtures_dir / f"{_TOP}.v"], _TOP, yosys_command=yosys_command)
+    netlist = Netlist.from_json(raw)
+    insert_sib_network(netlist, _TOP, graph, yosys_command=yosys_command, **options)
+    verilog = write_verilog_from_json(netlist.to_json(), yosys_command=yosys_command)
+    return _Design(graph, root, verilog)
+
+
+# --- the RTL's side ------------------------------------------------------------------------------
+
+
+class _Sample(NamedTuple):
+    """One row of tb_control_bus.v's trace, sampled before the row's rising TCK edge."""
+
+    tap: tuple  # state, instruction, capture_dr, shift_dr, update_dr, TDO (None while released)
+    bus: str  # ctrl_seen, MSB first: what the WRITE cells drive
+
+
+def _render(rows) -> str:
+    return "\n".join(" ".join(str(v) for v in row) for row in rows) + "\n"
+
+
+def _simulate(design, rows, fixtures_dir, iverilog_command, vvp_command) -> list[_Sample]:
+    """tb_control_bus.v's trace of ``rows``, (tms, tdi, trst_n, rst_n) each, one sample per
+    row."""
+    with tempfile.TemporaryDirectory(prefix="warptap-always-on-cross-sim-") as tmpdir:
+        path = Path(tmpdir) / f"{_TOP}_inserted.v"
+        path.write_text(design.verilog, encoding="utf-8")
+        stdout = run_verilog_testbench(
+            [path, fixtures_dir / "tb_control_bus.v"],
+            extra_inputs={"stimulus.txt": _render(rows)},
+            iverilog_command=iverilog_command,
+            vvp_command=vvp_command,
+        )
+    samples = []
+    for line in stdout.splitlines():
+        if not line.startswith("TRACE,"):
+            continue
+        _, state, instruction, capture, shift, update, tdo, _status, bus = line.split(",")
+        tap = (int(state), int(instruction), int(capture), int(shift), int(update))
+        samples.append(_Sample((*tap, tdo_bit(state, tdo)), bus))
+    assert len(samples) == len(rows)
+    return samples
+
+
+def _rows(segments) -> tuple[list[tuple], list[tuple[int, int]]]:
+    """``segments``: ("ops", tap_ir ops), lowered with to_cycles, or ("raw", rows) of
+    (tms, tdi, trst_n, rst_n). Returns the rows (the reset lead-in not included) and each shift
+    op's (first row, bits), the "ops" segments' only."""
+    rows: list[tuple] = []
+    ranges: list[tuple[int, int]] = []
+    for kind, body in segments:
+        if kind == "ops":
+            ranges += [(len(rows) + start, bits) for start, bits in shift_op_ranges(body)]
+            rows += [(tms, tdi, 1, 1) for tms, tdi in to_cycles(body)]
+        else:
+            rows += list(body)
+    return rows, ranges
+
+
+def _writes(graph: PhysicalGraph) -> list[InstrumentNode]:
+    """Every WRITE instrument in the network: SIB-gated, arm-gated and always-on."""
+    return [i for i in iter_instruments(graph.chain) if i.direction is InstrumentDirection.WRITE]
+
+
+def _driven(bus: str, instrument: InstrumentNode) -> int:
+    """What ``instrument``'s cells drive onto ``ctrl_seen``: bit k is its k-th bound bit, which
+    must carry a level, never x or z."""
+    value = 0
+    for k, binding in enumerate(instrument.signal_bits):
+        level = bus[len(bus) - 1 - binding.bit]
+        assert level in "01", f"{instrument.name} bit {k} drives {level!r}: ctrl_seen {bus}"
+        value |= int(level) << k
+    return value
+
+
+# --- the model's side ----------------------------------------------------------------------------
+
+
+def _network_model(graph: PhysicalGraph) -> tuple[TapModel, SibNetworkRegister]:
+    """TapModel + SibNetworkRegister for a TAP inserted with the defaults, the network
+    registered under IJTAG_ACCESS, reset and in Run-Test/Idle, where the reset lead-in leaves
+    the RTL."""
+    tap = TapModel(has_idcode=True, ijtag_access_opcode=OPCODE_IJTAG_ACCESS)
+    reg = SibNetworkRegister(graph)
+    tap.register_data_register(tap.network_instruction, reg)
+    tap.reset()
+    reg.reset()
+    tap.tick(0, 0)  # TEST_LOGIC_RESET -> RUN_TEST_IDLE, as the lead-in's last row
+    return tap, reg
+
+
+def _model_cells(chain: tuple, states: list) -> dict:
+    """Instrument name -> the model state that holds the instrument's cells (``inst_shift_ff``,
+    ``inst_po``): a leaf SIB's, a leaf arm's or an always-on slot's."""
+    found = {}
+    for node, state in zip(chain, states):
+        if isinstance(node, InstrumentNode):
+            found[node.name] = state
+            continue
+        owners = zip(node.arms, state.arms) if isinstance(node, ScanMuxNode) else [(node, state)]
+        for owner, owner_state in owners:
+            if owner.nested:
+                found.update(_model_cells(owner.nested, owner_state.children))
+            else:
+                found[owner.instrument.name] = owner_state
+    return found
+
+
+def _value(bits: list) -> int:
+    return sum(bit << k for k, bit in enumerate(bits))
+
+
+# --- both, cycle by cycle ------------------------------------------------------------------------
+
+
+class _Run(NamedTuple):
+    observed: list[int]  # the RTL's TDO per shift op, LSB first, as tap_ir_play.play() gives it
+    committed: list[dict]  # per row: each WRITE register's value on the RTL, before the row's edge
+    samples: list[_Sample]  # per row, the reset lead-in not included
+
+
+def _rtl_tdo(samples: list[_Sample], ranges: list[tuple[int, int]]) -> list[int]:
+    tdo = [sample.tap[5] for sample in samples]
+    return [bits_to_int(tdo[start : start + bits]) for start, bits in ranges]
+
+
+def _cross_simulate(
+    design: _Design,
+    segments: list,
+    fixtures_dir,
+    iverilog_command,
+    vvp_command,
+) -> _Run:
+    """Play ``segments`` (see :func:`_rows`) after the reset lead-in on the RTL and, row by row,
+    on :func:`_network_model`'s model, and assert they agree on every row: the TAP state,
+    instruction, strobes and TDO, and each WRITE register's committed value, the RTL's read off
+    ctrl_seen, as the edges before the row left it. One more idle row shows the last edge's
+    commits."""
+    rows, ranges = _rows(segments)
+    rows.append(_IDLE)
+    samples = _simulate(
+        design, _RESET_LEAD_IN + rows, fixtures_dir, iverilog_command, vvp_command
+    )[len(_RESET_LEAD_IN):]
+    tap, reg = _network_model(design.graph)
+    cells = _model_cells(design.graph.chain, reg._slots)
+    writes = _writes(design.graph)
+    committed: list[dict] = []
+    for i, ((tms, tdi, trst_n, rst_n), sample) in enumerate(zip(rows, samples)):
+        assert (trst_n, rst_n) == (1, 1)
+        on_rtl = {w.name: _driven(sample.bus, w) for w in writes}
+        in_model = {w.name: _value(cells[w.name].inst_po) for w in writes}
+        assert on_rtl == in_model, f"row {i} ({tap.state.name}): RTL {on_rtl}, model {in_model}"
+        committed.append(on_rtl)
+        state = tap.state
+        expected = (
+            state.value,
+            tap.instruction_opcode(),
+            int(state is TapState.CAPTURE_DR),
+            int(state is TapState.SHIFT_DR),
+            int(state is TapState.UPDATE_DR),
+            model_tdo(state, tap.tick(tms, tdi)),
+        )
+        assert sample.tap == expected, f"row {i} ({state.name}): RTL {sample.tap}, model {expected}"
+    return _Run(_rtl_tdo(samples, ranges), committed, samples)
+
+
+class _Program:
+    """A PDLInterpreter's ops after the IJTAG_ACCESS load, with every apply's target, the value
+    it wrote, and its last row: the payload scan's Update-DR, whose commits show in the next
+    row."""
+
+    def __init__(self, design: _Design) -> None:
+        self.pdl = PDLInterpreter(design.graph, design.root)
+        self.ops: list = _select()
+        self.applies: list[tuple[str, Optional[int], int]] = []
+        self.reads = 0
+
+    def apply(self, name: str, *, write: Optional[int] = None, read: Optional[int] = None) -> None:
+        self.pdl.iTarget(name)
+        if write is not None:
+            self.pdl.iWrite(write)
+        if read is not None:
+            self.pdl.iRead(read)
+            self.reads += 1
+        self.ops += self.pdl.iApply()
+        self.applies.append((name, write, len(to_cycles(self.ops)) - 1))
+
+
+def _assert_written_values_only(program: _Program, run: _Run) -> None:
+    """On the RTL, a WRITE register's value changes only right after the payload scan of an
+    apply that wrote it, to the value written. Every other Update-DR, an opening round's or
+    another target's payload scan, either doesn't commit it or gives it its held value back."""
+    written_at: dict[int, dict[str, int]] = {}
+    for name, value, last_row in program.applies:
+        if value is not None:
+            written_at.setdefault(last_row + 1, {})[name] = value
+    for row in range(1, len(run.committed)):
+        for name, now in run.committed[row].items():
+            before = run.committed[row - 1][name]
+            if now != before:
+                assert written_at.get(row, {}).get(name) == now, (
+                    f"{name} changed from {before:#b} to {now:#b} in row {row}, where nothing "
+                    "wrote it"
+                )
+
+
+# --- every shape: a PDL program on the RTL and on the model --------------------------------------
+
+# Each WRITE register has ctrl_in bits of its own; READ registers are stubs with asymmetric
+# capture values, so a reversed bit order shows.
+_SHAPES = {
+    "top_level_head": (
+        _read("head_r", 3, 0b011),
+        _write("head_w", 0, 1),
+        SibNode("sib_a", _read("a", 2, 0b10)),
+        SibNode("sib_b", _write("b", 2, 3)),
+    ),
+    "top_level_middle": (
+        SibNode("sib_a", _read("a", 2, 0b01)),
+        _write("mid_w", 0, 1, 2),
+        _read("mid_r", 2, 0b10),
+        SibNode("sib_b", _write("b", 3)),
+    ),
+    "top_level_tail": (
+        SibNode("sib_a", _write("a", 0)),
+        SibNode("sib_b", _read("b", 2, 0b01)),
+        _read("tail_r", 2, 0b10),
+        _write("tail_w", 1, 2, 3),
+    ),
+    "all_always_on": (
+        _write("p", 0, 1),
+        _read("q", 3, 0b110),
+        _write("r", 2, 3, 4),
+    ),
+    "in_series_behind_a_sib": (
+        SibNode("sib_h", None, nested=(
+            _write("s1", 0, 1), _read("s2", 3, 0b011), _write("s3", 2, 3, 4),
+        )),
+        SibNode("sib_x", _read("x", 1, 1)),
+    ),
+    "beside_sibs_in_a_segment": (
+        SibNode("sib_s", None, nested=(
+            SibNode("sib_x", _read("x", 2, 0b01)),
+            _write("seg_w", 0, 1, 2),
+            SibNode("sib_y", _write("y", 3, 4)),
+            _read("seg_r", 2, 0b10),
+        )),
+        SibNode("sib_z", _read("z", 1, 1)),
+    ),
+    "in_a_mux_arms_nested_chain": (
+        ScanMuxNode("mux_a", 2, arms=(
+            ScanArm((1,), nested=(
+                _write("arm_w", 0, 1), SibNode("sib_q", _read("q", 2, 0b10)), _read("arm_r", 1, 1),
+            )),
+            ScanArm((2,), instrument=_write("m2", 2, 3)),
+            ScanArm((3,), nested=(_read("only_r", 2, 0b01), _write("only_w", 4, 5, 6))),
+        )),
+        SibNode("sib_after", _read("after", 2, 0b01)),
+    ),
+    "after_a_selected_mux": (
+        ScanMuxNode("mux_a", 2, arms=(
+            ScanArm((1,), instrument=_read("m1", 3, 0b011)),
+            ScanArm((2,), instrument=_write("m2", 0, 1)),
+        )),
+        _write("aon_w", 2, 3, 4),
+        _read("aon_r", 2, 0b01),
+        SibNode("sib_after", _read("after", 2, 0b10)),
+    ),
+}
+
+_VALUES = {1: (1, 1), 2: (0b01, 0b10), 3: (0b011, 0b110)}  # per width: first and second write
+
+
+def _visit_every_instrument(program: _Program, graph: PhysicalGraph) -> dict[str, int]:
+    """Every instrument in turn, in chain order and then in reverse: a WRITE register written
+    (its second value the second time), a READ register read. Then every WRITE register is read
+    back. That reaches every SIB, arm and always-on register of the network from several
+    others, each kind of retarget with always-on registers on the path. Returns each WRITE
+    register's last value."""
+    instruments = list(iter_instruments(graph.chain))
+    written: dict[str, int] = {}
+    for turn, order in enumerate((instruments, instruments[::-1])):
+        for instrument in order:
+            if instrument.direction is InstrumentDirection.WRITE:
+                written[instrument.name] = _VALUES[instrument.width][turn]
+                program.apply(instrument.name, write=written[instrument.name])
+            else:
+                program.apply(instrument.name, read=instrument.capture_value)
+    for name, value in written.items():
+        program.apply(name, read=value)
+    return written
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_a_pdl_program_matches_the_model_on_every_cycle(
+    shape, fixtures_dir, yosys_command, iverilog_command, vvp_command
+):
+    """Always-on registers at the head, in the middle and at the tail of the top-level chain,
+    in a chain of nothing else, in series behind one SIB, beside SIBs in a SIB's segment, in
+    the nested chains of a mux's arms and after a selected mux, READ and WRITE. On every cycle
+    the RTL matches the model, every read passes on the RTL, and no WRITE register's signal
+    changes except when it is written."""
+    design = _insert(fixtures_dir, yosys_command, _SHAPES[shape])
+    program = _Program(design)
+    written = _visit_every_instrument(program, design.graph)
+
+    run = _cross_simulate(
+        design, [("ops", program.ops)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    assert [r.passed for r in check_reads(program.ops, run.observed)] == [True] * program.reads
+    assert run.committed[-1] == written
+    _assert_written_values_only(program, run)
