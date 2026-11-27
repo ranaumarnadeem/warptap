@@ -233,12 +233,20 @@ def _cross_simulate(
     fixtures_dir,
     iverilog_command,
     vvp_command,
+    *,
+    chip_reset: bool = False,
 ) -> _Run:
     """Play ``segments`` (see :func:`_rows`) after the reset lead-in on the RTL and, row by row,
     on :func:`_network_model`'s model, and assert they agree on every row: the TAP state,
     instruction, strobes and TDO, and each WRITE register's committed value, the RTL's read off
     ctrl_seen, as the edges before the row left it. One more idle row shows the last edge's
-    commits."""
+    commits.
+
+    With ``chip_reset`` (the design inserted with ``chip_reset="rst_n"``), a row holding rst_n
+    low clears every WRITE register's cells in the model, as the asynchronous clear of
+    ``instrument_write_clr`` does in the RTL. ``tck_reset_sync`` releases it two TCK edges
+    after rst_n rises; those two rows must be in Run-Test/Idle, where there is nothing to
+    lose."""
     rows, ranges = _rows(segments)
     rows.append(_IDLE)
     samples = _simulate(
@@ -248,8 +256,17 @@ def _cross_simulate(
     cells = _model_cells(design.graph.chain, reg._slots)
     writes = _writes(design.graph)
     committed: list[dict] = []
+    releasing = 0
     for i, ((tms, tdi, trst_n, rst_n), sample) in enumerate(zip(rows, samples)):
-        assert (trst_n, rst_n) == (1, 1)
+        assert trst_n == 1
+        if chip_reset and not rst_n:
+            for instrument in writes:
+                cells[instrument.name].inst_shift_ff = [0] * instrument.width
+                cells[instrument.name].inst_po = [0] * instrument.width
+            releasing = 2
+        elif releasing:
+            assert tap.state is TapState.RUN_TEST_IDLE, f"row {i}: the chip reset is releasing"
+            releasing -= 1
         on_rtl = {w.name: _driven(sample.bus, w) for w in writes}
         in_model = {w.name: _value(cells[w.name].inst_po) for w in writes}
         assert on_rtl == in_model, f"row {i} ({tap.state.name}): RTL {on_rtl}, model {in_model}"
@@ -642,3 +659,54 @@ def test_an_always_on_read_register_reads_a_real_signal(
     assert [r.passed for r in check_reads(program.ops, run.observed)] == [True] * 4
     assert run.committed[-1] == {"ctl": 0b011, "seg_w": 0b10}
     assert {sample.status[-3:] for sample in run.samples[-20:]} == {"011"}
+
+
+# --- chip_reset ----------------------------------------------------------------------------------
+
+
+def test_a_chip_reset_clears_always_on_write_registers_until_a_scan_restores_them(
+    fixtures_dir, yosys_command, iverilog_command, vvp_command
+):
+    """With chip_reset, always-on WRITE registers are instrument_write_clr cells, cleared by a
+    chip reset like every WRITE register, while the SIBs keep their state. The interpreter
+    doesn't see it, the limit its docstring documents: its held values still say ctl = 0b101 and
+    seg = 0b10, so the next scan through each register's live segment commits that value back.
+    For ctl, at the top level, that is the first scan after the reset, x's opening round. For
+    seg, in sib_h's segment, it is the first that keeps sib_h open, seg_r's payload scan: x's
+    round closes sib_h and seg_r's opens it again, edges seg's cells don't commit on. Until
+    then the RTL drives 0. The model, its WRITE cells cleared on the reset rows, matches the RTL
+    on every cycle."""
+    chain = (
+        _write("ctl", 0, 1, 2),
+        SibNode("sib_h", None, nested=(_write("seg", 3, 4), _read("seg_r", 2, 0b01))),
+        SibNode("sib_x", _read("x", 2, 0b10)),
+    )
+    design = _insert(fixtures_dir, yosys_command, chain, chip_reset="rst_n")
+    program = _Program(design)
+    program.apply("ctl", write=0b101)
+    program.apply("seg", write=0b10)
+    split = len(program.ops)
+    program.apply("x", read=0b10)
+    program.apply("seg_r", read=0b01)
+    program.apply("ctl", read=0b101)
+    program.apply("seg", read=0b10)
+    reset = [_IDLE] * 2 + [(0, 0, 1, 0)] * 2 + [_IDLE] * 4  # TAP idle in Run-Test/Idle
+    segments = [("ops", program.ops[:split]), ("raw", reset), ("ops", program.ops[split:])]
+
+    run = _cross_simulate(
+        design, segments, fixtures_dir, iverilog_command, vvp_command, chip_reset=True
+    )
+
+    cleared = len(to_cycles(program.ops[:split])) + 2  # the first row rst_n is low
+    assert run.committed[cleared - 1] == {"ctl": 0b101, "seg": 0b10}
+    assert run.committed[cleared] == {"ctl": 0, "seg": 0}
+    first_update = next(
+        row for row in range(cleared, len(run.samples)) if run.samples[row].tap[4]
+    )
+    seg_r_payload = program.applies[3][2] + len(reset)
+    assert program.applies[3][0] == "seg_r"
+    assert {row["ctl"] for row in run.committed[cleared : first_update + 1]} == {0}
+    assert {row["ctl"] for row in run.committed[first_update + 1 :]} == {0b101}
+    assert {row["seg"] for row in run.committed[cleared : seg_r_payload + 1]} == {0}
+    assert {row["seg"] for row in run.committed[seg_r_payload + 1 :]} == {0b10}
+    assert [r.passed for r in check_reads(program.ops, run.observed)] == [True] * 4
