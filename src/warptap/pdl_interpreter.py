@@ -127,9 +127,9 @@ def _read_mask_bits(total_bits: int, offset: int, low: int, high: int) -> list[i
 
 def _find_instrument(chain: tuple, instrument_name: str) -> Optional[InstrumentNode]:
     """The :class:`~warptap.icl_model.InstrumentNode` named ``instrument_name`` anywhere in
-    ``chain``, recursing into a nested ``SibNode.nested`` sub-chain or a
-    :class:`~warptap.icl_model.ScanMuxNode`'s own arms (nested or leaf): the first match of
-    :func:`~warptap.icl_model.iter_instruments`, the instrument walk every consumer shares.
+    ``chain``, an always-on one included, recursing into a nested ``SibNode.nested`` sub-chain
+    or a :class:`~warptap.icl_model.ScanMuxNode`'s own arms (nested or leaf): the first match
+    of :func:`~warptap.icl_model.iter_instruments`, the instrument walk every consumer shares.
     Two real callers need this: ``iApply``'s own write-instrument-payload-defaulting fix
     needs a target's real ``direction`` regardless of nesting depth or mux-gating, and
     ``_resolve_field`` needs a target's declared ``aliases`` for ``iWrite``/``iRead``'s own
@@ -174,7 +174,23 @@ def _set_bit_range(current: int, low: int, high: int, value: int) -> int:
 
 class PDLInterpreter:
     """Drives ``iTarget``/``iWrite``/``iRead``/``iRunLoop``/``iApply`` against a single SIB
-    network (implementation_plan.md §7 Stage 4), flat or nested.
+    network (implementation_plan.md §7 Stage 4), flat or nested, with ScanMuxes and always-on
+    instruments.
+
+    A target can be any instrument in the network: one a SIB or a mux arm gates, or an
+    always-on one, a bare :class:`~warptap.icl_model.InstrumentNode` in a chain (the top-level
+    chain, a SIB's segment, a mux arm's nested chain), which is on the scan path whenever its
+    segment is and has no select bit of its own.
+
+    The interpreter keeps what it last left the network in, starting from the state after a
+    reset: which SIBs are open and which arm each mux is on (``_currently_open``, all closed)
+    and each WRITE register's committed value (``_committed_writes``, all 0). Every scan gives
+    each non-target WRITE register that commits on it that value back (``iApply``'s held
+    values), so a register keeps its value however other targets are reached. That holds
+    while the interpreter sees every change. A chip reset
+    (``insert_sib_network(chip_reset=...)``) clears the WRITE registers without it, and after
+    one the next scan through a register's live segment puts its old value back, until the
+    next write to it.
 
     ``program`` holds DR scans only; it never loads an instruction. Before playing it, the TAP
     must hold the one instruction that selects the network. For a TAP inserted with the
@@ -191,12 +207,11 @@ class PDLInterpreter:
         self._root = root
         self._scope: Optional[ModuleInstance] = None
         self._pending_writes: dict[str, int] = {}
-        # Last-known committed value per WRITE-direction instrument, across separate iApply
-        # calls -- empty here matches real hardware's own guaranteed post-reset-to-0 state
-        # (instrument_write.v's own `po <= 1'b0` on trst_n), recovered via .get(name, 0). See
-        # iApply's own phase-2 payload selection and iWrite's own sub-field merge, both of
-        # which fall back to this instead of a bare 0 (a real, confirmed bug fix -- see
-        # iApply's own docstring for the full mechanism).
+        # Last committed value of each WRITE register, by instrument name, across iApply
+        # calls; a missing name is 0, a register's value after a reset (instrument_write.v's
+        # `po <= 1'b0` on trst_n). iApply's phase-2 payload and iWrite's field merge fall back
+        # to it instead of a bare 0, and every scan iApply emits gives each non-target WRITE
+        # register that commits on it its value from here (held values).
         self._committed_writes: dict[str, int] = {}
         # (expected, low_bit, high_bit) -- (low_bit, high_bit) = (None, None) means "whole
         # instrument," resolved against the target's real width in iApply itself.
@@ -300,86 +315,52 @@ class PDLInterpreter:
         self.history.append(PdlRunLoopStmt(count, sck_port))
 
     def iApply(self) -> list[Union[ShiftDR, GotoState]]:
-        """The sole action command. Resolves the current scope's gating SIB, emits phase 1
-        (one or more rounds closing whatever's open and opening the new target -- sized
-        against the network's actual prior state, implementation_plan.md §3.3's
-        ``network_configuration`` seam) then phase 2 (shift the real payload/expected-read
-        value with the target's segment now spliced in), clears the pending write/read for
-        this target, and returns the ops (also appended to ``self.program``).
+        """The sole action command: reaches the current scope's instrument, shifts its
+        payload and its expected read, clears its pending write and read, and returns the ops
+        (also appended to ``self.program``).
 
-        Phase 1 is one round per :func:`~warptap.sib_retarget.stage_open_sequence` entry, not
-        always exactly one: a closed SIB's nested content isn't physically part of the live
-        scan chain yet (confirmed against real RTL, ``tests/test_sib_cell_nested_cross_sim.
-        py``), so opening a target nested ``d`` levels deep genuinely needs ``d`` separate
-        Capture-Shift-Update rounds, each one committing one more ancestor open before the
-        next round can address anything inside it. For today's -- and every pre-nesting --
-        case (a directly-gated top-level instrument), this loop runs exactly once, with the
-        same ``open_now``/``open_after`` values phase 1 always used, so behavior is
-        byte-identical to before this loop existed.
+        Phase 1 opens the target's path, the SIBs and mux arms that enclose it
+        (:func:`~warptap.sib_retarget.open_path_to`), one round per
+        :func:`~warptap.sib_retarget.stage_open_sequence` entry. A closed SIB's nested content
+        isn't on the scan path (``tests/test_sib_cell_nested_cross_sim.py``), so from a closed
+        network a target ``d`` levels deep takes ``d`` rounds, each opening one more level; a
+        mux arm opens the same way, its round committing the arm. Each round closes whatever
+        else is open, and its length is that of what is open as it starts
+        (``self._currently_open`` for the first round, the previous round's map after that):
+        content another target left open is still on the path. When ``self._currently_open``
+        already has the whole path open there is no round, and nothing else is closed either.
+        A top-level always-on target's path is empty, so it gets no round;
+        ``stage_open_sequence`` answers an empty target with one all-closed round, which
+        ``tap_integrity``'s ``network_closed`` probe relies on, so that case is decided here.
 
-        Each round's length is a function of whatever is open *right now* (``self.
-        _currently_open`` for the first round; the previous round's own result after that),
-        not a static ``len(graph.chain)`` baseline -- if a previous ``iApply`` targeting a
-        different instrument left some other SIB open, the first round must shift through
-        that instrument's still-physically-present content (as don't-care garbage) to close
-        it. This is load-bearing for correctly sequencing back-to-back ``iApply`` calls, not
-        merely future-SAT-extension bookkeeping.
+        Phase 2 is one scan through what phase 1 left open, every select bit kept as it is,
+        with the target's content on the path: a leaf SIB's or a leaf arm's instrument, or an
+        always-on register in a live chain. Its cells get the payload: the pending ``iWrite``,
+        else for a WRITE target its last committed value (``self._committed_writes``), never a
+        bare 0, since this scan always commits a WRITE target (its gate stays live across it;
+        real-RTL regression tests in ``tests/test_sib_insert_write_instrument_cross_sim.py``
+        and ``tests/test_sib_insert_scan_mux_cross_sim.py``). A pending ``iRead`` expects its
+        value in the same cells, masked to the target, or to the field it named.
 
-        For a READ instrument this garbage shift has zero lasting effect (``bc1_shift_only.v``
-        has no update latch). **For a WRITE instrument it does** (implementation_plan.md §7
-        Stage 9): every phase-1 round always feeds ``0`` for a non-target slot's content
-        (``sib_layout.compose_bits``'s own documented behavior), and ``instrument_write.v``'s
-        update-latch commits on any edge that leaves its gating SIB open both before and
-        after -- which includes a phase-1 round's own Update-DR whenever a WRITE instrument
-        stays open across it. Retargeting *away* from an open WRITE instrument (closing it) is
-        safe -- the closing edge itself is gated off (open-before but not-open-after) -- and a
-        value survives being closed and later reopened via a *different* intermediate target,
-        since it's never touched while closed.
+        Held values: a WRITE register commits on every Update-DR where its gate stays live
+        across the round (``sib_layout.compose_bits``'s ``held`` rule), so not only when it is
+        the target. A top-level always-on one commits on every scan; SIB S's instrument, or one
+        in S's segment, on every scan that keeps S open; a mux arm's instrument, or one in the
+        arm's nested chain, on every scan that keeps the arm selected. Every round, phase 1's
+        and phase 2's, passes ``held=self._committed_writes`` as it stood before this apply, so
+        such a register gets its committed value back instead of the 0 fill (in phase 2 the
+        target's payload comes first), and it keeps the value last written to it however other
+        targets are reached. For example, after ``t`` (a WRITE register behind SIB ``sib_t`` in
+        hierarchy SIB ``sib_s``) is written, an always-on target directly in ``sib_s``'s
+        segment has its whole path open: no round runs, ``sib_t`` stays open, and the payload
+        scan passes through ``t`` and commits it, with its own value. READ registers have no
+        update latch, so what a scan leaves in them doesn't matter.
 
-        **The one case this used to NOT protect -- fixed by :func:`~warptap.sib_retarget.
-        stage_open_sequence`'s own ``currently_open`` parameter (retargeting shift-length
-        optimization plan)**: calling ``iApply`` twice in a row for the *same* still-open
-        WRITE instrument with no intervening different target. Before the fix, phase 1's
-        round saw that instrument open both before and after (nothing changed) and still ran
-        a real Update-DR, so its 0 don't-care fill committed, clobbering the value before
-        phase 2 ever ran -- confirmed as a real bug on real RTL (not just the Python model),
-        for both a plain SIB and a :class:`~warptap.icl_model.ScanMuxNode` arm, before this
-        fix landed. Since ``target_open`` in that exact scenario is byte-identical to
-        ``self._currently_open``, :func:`~warptap.sib_retarget.stage_open_sequence` now
-        returns zero rounds for phase 1 -- no redundant Update-DR occurs at all, so there is
-        nothing left to clobber the value. See ``tests/test_sib_insert_write_instrument_
-        cross_sim.py``/``tests/test_sib_insert_scan_mux_cross_sim.py`` for the permanent real-
-        RTL regression tests proving this.
-
-        **Targeting an instrument gated by a :class:`~warptap.icl_model.ScanMuxNode` arm --
-        including switching directly from one already-open arm to a different one -- needed no
-        changes here at all** (multi-arm ScanMux plan Phase 4): ``open_path_to``'s own
-        ``PathStep.value`` already carries which arm, and phase 1's existing round-per-
-        ``stage_open_sequence``-entry loop already isolates "commit the new arm" (phase 1,
-        ``target_sib=None``) from "deliver its payload" (phase 2) into separate rounds --
-        exactly the same separation a hierarchy SIB's own open-then-descend already needed, not
-        a new mechanism. Confirmed by :mod:`tests.test_pdl_interpreter_scan_mux`, which drives
-        this exact method (not a hand-built ``compose_bits`` sequence) through an arm switch.
-
-        **A real, confirmed bug, fixed by ``self._committed_writes``**: phase 2's own
-        ``compose_bits`` call always re-asserts the identical ``opened``/``opened`` state
-        before and after, so ``stays_matched``/``stays_open`` always holds for the target
-        across that edge -- phase 2 *always* commits its own payload, regardless of whether a
-        fresh ``iWrite`` was queued this apply. Before this fix, no fresh ``iWrite`` meant
-        ``payload`` silently defaulted to ``0``, which still committed -- a read-only ``iApply``
-        of an already-open WRITE instrument (no fresh write, ``iRead`` only) correctly observed
-        its own real value (self-captured at Capture-DR, *before* that same round's own
-        zero-fill Update-DR), but silently zeroed it out for any *later* touch. Confirmed as a
-        real bug on real RTL (not just the Python model), for both a plain SIB and a
-        :class:`~warptap.icl_model.ScanMuxNode` arm, before this fix landed -- and unrelated to
-        the phase-1 fix two paragraphs up (that one only ever protected the *first* reapply;
-        this covers every later one too, and every plain read-only touch in between). Now,
-        absent a fresh ``iWrite``, phase 2's own payload falls back to
-        ``self._committed_writes``, the target's own last-known committed value, instead of a
-        bare ``0`` -- re-asserting what's already there is a real, physically correct no-op
-        commit, not a fresh clobber. See ``tests/test_sib_insert_write_instrument_cross_
-        sim.py``/``tests/test_sib_insert_scan_mux_cross_sim.py`` for the permanent real-RTL
-        regression tests proving this.
+        Limit: ``self._committed_writes`` holds the writes this interpreter made since a
+        reset. A chip reset (``insert_sib_network(chip_reset=...)``) clears every WRITE
+        register without the interpreter seeing it (SIBs and muxes keep their state), so after
+        one ``self._committed_writes`` is stale, and held values put a register's old value
+        back on the next scan through its live segment, until the next write to it.
         """
         scope = self._require_scope("iApply")
         self.history.append(PdlApplyStmt())
@@ -413,7 +394,7 @@ class PDLInterpreter:
             ops.append(ShiftDR(len1, tdi=bits_to_int(list(reversed(bits1)))))
             ops.append(GotoState(TapState.RUN_TEST_IDLE))
             prior_open = open_after
-        opened = prior_open  # == target_open plus every implied ancestor, each with its value
+        opened = prior_open  # the whole path, each step with its value; more if no round ran
         self._currently_open = opened
 
         # Phase 2: shift the real payload, re-asserting the same (now-physical) select
