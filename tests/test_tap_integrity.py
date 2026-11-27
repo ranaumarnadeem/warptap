@@ -586,24 +586,83 @@ _REACHES_TDO = {
 }
 
 
+@pytest.mark.parametrize("tap", [_IJTAG_ACCESS, _EXTEST], ids=["ijtag", "extest"])
 @pytest.mark.parametrize("name", list(_REACHES_TDO))
-def test_an_always_on_register_is_compared_wherever_its_segment_is_live(name):
+def test_an_always_on_register_is_compared_wherever_its_segment_is_live(name, tap):
     """Flipping every bit of a READ register's capture value flips TDO in exactly the tests
-    that scan through its segment, on care bits only. Made live, the register masks those
-    same bits and no others."""
+    that scan through its segment, on care bits only; with EXTEST selecting the network, the
+    tail register is also in sample_preload, in the trailing run SAMPLE/PRELOAD shifts. Made
+    live, the register masks those same bits and no others."""
     graph = _always_on_graph()
     ins = _instrument(graph, name)
-    program = _always_on_program(graph)
+    program = _always_on_program(graph, tap=tap)
     flipped = _always_on_program(
-        _always_on_graph({name: ins.capture_value ^ ((1 << ins.width) - 1)})
+        _always_on_graph({name: ins.capture_value ^ ((1 << ins.width) - 1)}), tap=tap
     )
     changed = [
         i for i, (a, b) in enumerate(zip(program.cycles, flipped.cycles)) if a.tdo != b.tdo
     ]
-    assert {program.cycles[i].test for i in changed} == _REACHES_TDO[name]
+    expected = set(_REACHES_TDO[name])
+    if name == "tail" and tap is _EXTEST:
+        expected.add("sample_preload")
+    assert {program.cycles[i].test for i in changed} == expected
     assert all(program.cycles[i].care and flipped.cycles[i].care for i in changed)
-    live = _always_on_program(graph, live=[name])
+    live = _always_on_program(graph, tap=tap, live=[name])
     assert [i for i, c in enumerate(live.cycles) if c.shift and not c.care] == changed
+
+
+# (chain, TDO of sample_preload after the IR load with EXTEST selecting the network)
+_TRAILING_RUNS = {
+    # t2's capture, t1's, then sib_a's frozen bit (open_sib_a leaves it open).
+    "after_a_sib": (
+        (
+            InstrumentNode("head", 2, 0b10),
+            SibNode("sib_a", InstrumentNode("a", 2, 0b10)),
+            InstrumentNode("t1", 2, 0b01),
+            InstrumentNode("t2", 3, 0b011),
+        ),
+        [0, 1, 1] + [0, 1] + [1] * (4 + MARGIN),
+    ),
+    # t's capture, then bit 0 of mux_a's frozen select register: open_mux_a_1 leaves it on
+    # value 1, so bit 0 is 1 and bit 1 is 0.
+    "after_a_mux": (
+        (
+            ScanMuxNode("mux_a", select_width=2, arms=(
+                ScanArm(values=(2,), instrument=InstrumentNode("a", 1, 0)),
+                ScanArm(values=(1,), instrument=InstrumentNode("b", 2, 0b10)),
+            )),
+            InstrumentNode("t", 2, 0b01),
+        ),
+        [0, 1] + [1] * (2 + MARGIN),
+    ),
+    # q's capture, p's, then TDI: the sentinel the scan feeds, 5 bits late.
+    "every_slot_always_on": (
+        (InstrumentNode("p", 2, 0b01), InstrumentNode("q", 3, 0b110)),
+        [1, 1, 0] + [0, 1] + _sentinel(2 + 5 + MARGIN)[: 2 + MARGIN],
+    ),
+    # No run: sib_a's frozen bit for the whole scan, which is as long as without head.
+    "no_run": (
+        (InstrumentNode("head", 3, 0b011), SibNode("sib_a", InstrumentNode("a", 2, 0b10))),
+        [1] * (2 + MARGIN),
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", list(_TRAILING_RUNS))
+def test_with_extest_sample_preload_shifts_the_trailing_always_on_run_then_its_feed(shape):
+    """SAMPLE/PRELOAD puts the network's tail on TDO without selecting the network: no SIB or
+    mux moves, but the top-level always-on registers after the last of them shift. TDO shows
+    their captures, last register first and each last bit first, then what feeds the run, for
+    len(chain) + margin bits: the scan is the run's width longer. Nothing before the run
+    shows. With IJTAG_ACCESS the same scan is BYPASS: its 0, then the sentinel one bit late."""
+    chain, expected = _TRAILING_RUNS[shape]
+    graph = PhysicalGraph(chain=chain)
+    program = _always_on_program(graph, tap=_EXTEST)
+    scan = [c for c in program.cycles if c.test == "sample_preload" and c.shift][4:]
+    assert [c.tdo for c in scan] == expected
+    assert all(c.care for c in scan)
+    bits = _shifted(_always_on_program(graph, tap=_IJTAG_ACCESS), "sample_preload")[4:]
+    assert bits == [0] + _sentinel(len(expected))[: len(expected) - 1]
 
 
 def test_an_always_on_register_on_a_design_signal_is_live_until_pinned():

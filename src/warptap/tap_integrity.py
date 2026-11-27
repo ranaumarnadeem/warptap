@@ -140,9 +140,13 @@ def _dr_scan_cycles(bits: int, tdi: int) -> list[tuple[int, int]]:
 
 
 class _NetworkTail:
-    """SAMPLE/PRELOAD's data register in a SIB design: tap_core puts the network's tail on
-    TDO, and the network, not selected, neither shifts nor updates; only its instrument
-    leaves capture (:meth:`~warptap.sib_model.SibNetworkRegister.capture_unselected`)."""
+    """SAMPLE/PRELOAD's data register in a TAP whose network EXTEST selects: tap_core puts the
+    network's tail on TDO. The network isn't selected, so nothing updates and no SIB or mux
+    moves. Every instrument's cells capture
+    (:meth:`~warptap.sib_model.SibNetworkRegister.capture_unselected`), and the trailing run of
+    top-level always-on registers, the only cells between TDO and a frozen ``so`` (or TDI),
+    shifts (:meth:`~warptap.sib_model.SibNetworkRegister.shift_unselected`); without such a
+    run TDO is the frozen tail for the whole scan."""
 
     def __init__(self, network: SibNetworkRegister) -> None:
         self._network = network
@@ -151,7 +155,7 @@ class _NetworkTail:
         self._network.capture_unselected()
 
     def shift(self, tdi: int) -> int:
-        return self._network.tail()
+        return self._network.shift_unselected(tdi)
 
     def update(self) -> None:
         pass
@@ -619,16 +623,33 @@ def _tap_path_tests(tap: TapConfig, margin: int) -> list[IntegrityTest]:
     return tests
 
 
+def _trailing_always_on_bits(graph: PhysicalGraph) -> int:
+    """The width of the run of top-level always-on registers after the last top-level SIB or
+    mux (the whole chain's, if every top-level slot is always on): what SAMPLE/PRELOAD shifts
+    when EXTEST selects the network."""
+    bits = 0
+    for slot in reversed(graph.chain):
+        if not isinstance(slot, InstrumentNode):
+            break
+        bits += slot.width
+    return bits
+
+
 def _network_hold_tests(
     graph: PhysicalGraph, opened: Union[frozenset, dict], tap: TapConfig, margin: int
 ) -> list[IntegrityTest]:
     """SAMPLE/PRELOAD (with IJTAG_ACCESS, EXTEST and then SAMPLE/PRELOAD, both BYPASS there),
     then one scan under the network's instruction, paused through the network as ``opened``
     (what the probes left open), holding an alternating pattern and then its complement; the
-    scan ends by closing every SIB."""
+    scan ends by closing every SIB.
+
+    The board scans are ``len(graph.chain) + margin`` bits long, plus the width of the
+    trailing run of top-level always-on registers. With EXTEST selecting the network,
+    SAMPLE/PRELOAD shifts that run: TDO shows its captured bits, then what feeds it (the
+    frozen ``so`` before it, or TDI) for as many bits as a network without the run gets."""
     ir_width = tap.ir_width
     tests = []
-    bits = len(graph.chain) + margin
+    bits = len(graph.chain) + _trailing_always_on_bits(graph) + margin
     board = [("sample_preload", OPCODE_SAMPLE_PRELOAD)]
     if tap.ijtag_access_opcode is not None:
         board.insert(0, ("extest", OPCODE_EXTEST))
