@@ -4,9 +4,14 @@ model; this is where it meets tap_core.v and the SIB/mux/instrument cells).
 Positive: the program for a network passes on that network's RTL, with EXTEST or with
 IJTAG_ACCESS selecting it: flat with a live READ instrument (real_signal.v's status_out,
 masked), nested, a ScanMux with that instrument in an arm, and a ScanMux with stub arms, whose
-every bit is compared. Negative: a program built for a different network (wrong width,
-swapped order, a missing SIB) or a different TAP (IDCODE value, IR width, the other network
-instruction) fails, naming the first test that sees the difference.
+every bit is compared. Then always-on registers (bare InstrumentNodes in a chain): at the top
+level, a WRITE one driving a design input and a trailing run with a live READ one on a design
+signal, which SAMPLE/PRELOAD shifts when EXTEST selects the network; a READ and a WRITE one in
+a SIB's segment beside a SIB and a WRITE one in a mux arm; and a network of nothing else, whose
+run SAMPLE/PRELOAD feeds from TDI. Negative: a program built for a different network (wrong
+width, swapped order, a missing SIB, a missing always-on register or one of another width) or
+a different TAP (IDCODE value, IR width, the other network instruction) fails, naming the
+first test that sees the difference.
 """
 
 from __future__ import annotations
@@ -25,7 +30,10 @@ from warptap.icl_model import (
     PhysicalGraph,
     ScanArm,
     ScanMuxNode,
+    SibNode,
     SignalBinding,
+    iter_instruments,
+    validate_physical_graph,
 )
 from warptap.netlist import Netlist
 from warptap.sib_insert import insert_sib_network
@@ -94,6 +102,14 @@ def _inserted(
     return write_verilog_from_json(netlist.to_json(), yosys_command=yosys_command)
 
 
+# Each design's testbench, and the stimulus columns it takes after tms, tdi, trst_n and rst_n.
+_TESTBENCHES = {
+    "real_signal": ("tb_real_signal.v", ""),
+    "wide_signal": ("tb_wide_signal.v", ""),
+    "trivial": ("tb_sib_trivial.v", " 0 0"),
+}
+
+
 def _observed_tdo(
     fixtures_dir, iverilog_command, vvp_command, design: str, verilog: str,
     program: IntegrityProgram,
@@ -101,10 +117,7 @@ def _observed_tdo(
     """One TDO per program cycle, sampled before the rising edge (``None`` outside the
     shift states, where the pin is released). The design's own reset follows TRST;
     trivial's a/b inputs stay 0."""
-    if design == "real_signal":
-        testbench, extra = "tb_real_signal.v", ""
-    else:
-        testbench, extra = "tb_sib_trivial.v", " 0 0"
+    testbench, extra = _TESTBENCHES[design]
     rows = [f"{c.tms} {c.tdi} {c.trst_n} {c.trst_n}{extra}" for c in program.cycles]
     with tempfile.TemporaryDirectory(prefix="warptap-integrity-cross-sim-") as tmpdir:
         path = Path(tmpdir) / f"{design}_inserted.v"
@@ -235,4 +248,151 @@ def test_a_program_for_the_other_network_instruction_fails_at_its_opcode(
         _observed_tdo(fixtures_dir, iverilog_command, vvp_command, "trivial", verilog, program),
     )
 
+    assert result.failures[0].test == first_failure
+
+
+# --- always-on registers ------------------------------------------------------------------------
+
+
+def _bound(port: str, width: int) -> tuple[SignalBinding, ...]:
+    return tuple(SignalBinding(port, k) for k in range(width))
+
+
+def _write(name: str, port: str, width: int) -> InstrumentNode:
+    return InstrumentNode(name, width, 0, InstrumentDirection.WRITE, _bound(port, width))
+
+
+def _live_read(name: str, port: str, width: int) -> InstrumentNode:
+    return InstrumentNode(name, width, 0, InstrumentDirection.READ, _bound(port, width))
+
+
+# (design, chain). wide_signal's status_out[2:0] is its ctrl_in[2:0] one clock later, so a
+# network that reads status_out drives all of ctrl_in (an undriven bit reads x); nothing in
+# the design reads ctrl2_in[1:0].
+_ALWAYS_ON = {
+    # A WRITE register at the head, then a SIB, then a trailing run: the live register and a
+    # stub. With EXTEST selecting the network, SAMPLE/PRELOAD shifts the run, fed by the SIB's
+    # frozen bit.
+    "top_level": ("wide_signal", (
+        _write("ctrl", "ctrl_in", 3),
+        SibNode("sib_stub", InstrumentNode("stub", 2, 0b10)),
+        _live_read("status", "status_out", 3),
+        InstrumentNode("tail_stub", 2, 0b01),
+    )),
+    # The live register and a WRITE one in sib_h's segment, beside sib_x; a WRITE one beside
+    # sib_y in mux_m arm 1's nested chain.
+    "in_segments": ("wide_signal", (
+        SibNode("sib_h", None, nested=(
+            SibNode("sib_x", InstrumentNode("x", 1, 1)),
+            _live_read("status", "status_out", 3),
+            _write("ctrl", "ctrl_in", 3),
+        )),
+        ScanMuxNode("mux_m", select_width=2, arms=(
+            ScanArm(values=(1,), nested=(
+                _write("ctrl2", "ctrl2_in", 2), SibNode("sib_y", InstrumentNode("y", 1, 0)),
+            )),
+            ScanArm(values=(2,), instrument=InstrumentNode("z", 2, 0b10)),
+        )),
+    )),
+    # Nothing but always-on registers: the whole chain is the run SAMPLE/PRELOAD shifts, fed
+    # from TDI.
+    "always_on_only": ("real_signal", (
+        _write("ctrl_write", "ctrl_in", 1),
+        InstrumentNode("stub", 3, 0b101),
+        _live_read("status_read", "status_out", 1),
+    )),
+}
+
+
+def _always_on_network(network: str) -> tuple[str, PhysicalGraph, ModuleInstance]:
+    design, chain = _ALWAYS_ON[network]
+    graph = PhysicalGraph(chain=chain)
+    validate_physical_graph(graph)
+    root = ModuleInstance(
+        design, children=tuple(ModuleInstance(i.name) for i in iter_instruments(chain))
+    )
+    return design, graph, root
+
+
+@pytest.mark.parametrize("ijtag_access_opcode", [None, OPCODE_IJTAG_ACCESS], ids=["extest", "ijtag"])
+@pytest.mark.parametrize("network", list(_ALWAYS_ON))
+def test_the_program_passes_on_always_on_rtl(
+    network, ijtag_access_opcode, fixtures_dir, yosys_command, iverilog_command, vvp_command
+):
+    """Each always-on network's program passes on its RTL, the live register's bits masked and
+    every always-on WRITE register written and read back. With EXTEST selecting the network
+    and a trailing run, sample_preload compares the run's other bits and its feed, 0s and 1s
+    both: the run moves on the RTL as in the model."""
+    design, graph, root = _always_on_network(network)
+    tap = TapConfig(ijtag_access_opcode=ijtag_access_opcode)
+    program = build_integrity_program(graph, root, tap=tap)
+    verilog = _inserted(
+        fixtures_dir, yosys_command, design, graph, ijtag_access_opcode=ijtag_access_opcode
+    )
+
+    observed = _observed_tdo(fixtures_dir, iverilog_command, vvp_command, design, verilog, program)
+    result = check_integrity(program, observed)
+
+    assert result.passed, result.failures
+    assert result.compared > 200
+    assert any(c.shift and not c.care for c in program.cycles)
+    writes = [
+        f"write_readback_{i.name}"
+        for i in iter_instruments(graph.chain)
+        if i.direction is InstrumentDirection.WRITE
+    ]
+    assert [t.name for t in program.tests if t.name.startswith("write_readback_")] == writes
+    if ijtag_access_opcode is None and network != "in_segments":
+        scan = [c for c in program.cycles if c.test == "sample_preload" and c.shift][4:]
+        assert any(not c.care for c in scan)
+        assert {c.tdo for c in scan if c.care} == {0, 1}
+
+
+_HEAD = InstrumentNode("h", 2, 0b10)
+_SIB_A = SibNode("sib_a", InstrumentNode("a", 1, 1))
+_TAIL = InstrumentNode("t", 3, 0b011)
+_SIB_X = SibNode("sib_x", InstrumentNode("x", 2, 0b01))
+_SIB_Y = SibNode("sib_y", InstrumentNode("y", 1, 0))
+_SEGMENT = InstrumentNode("m", 2, 0b10)
+
+
+@pytest.mark.parametrize(
+    ("built", "inserted", "first_failure"),
+    [
+        ((_SIB_A, _TAIL), (_HEAD, _SIB_A, _TAIL), "network_closed"),
+        (
+            (SibNode("sib_s", None, nested=(_SIB_X, _SIB_Y)),),
+            (SibNode("sib_s", None, nested=(_SIB_X, _SEGMENT, _SIB_Y)),),
+            "open_sib_s",
+        ),
+        ((_HEAD, _SIB_A, _TAIL._replace(width=2, capture_value=0b11)), (_HEAD, _SIB_A, _TAIL),
+         "network_closed"),
+        (
+            (SibNode("sib_s", None, nested=(_SIB_X, _SEGMENT._replace(width=3))),),
+            (SibNode("sib_s", None, nested=(_SIB_X, _SEGMENT)),),
+            "open_sib_s",
+        ),
+    ],
+    ids=["missing_at_the_top_level", "missing_in_a_segment", "top_level_width", "segment_width"],
+)
+def test_a_program_without_an_always_on_register_fails_where_it_is_first_scanned(
+    built, inserted, first_failure, fixtures_dir, yosys_command, iverilog_command, vvp_command
+):
+    """A program built for the network without one of its always-on registers, or with one of
+    another width, fails first in the first test that scans through that register's segment:
+    network_closed for a top-level one, the probe that opens the SIB for one in its segment.
+    Every test before it passes."""
+    graph = PhysicalGraph(chain=built)
+    root = ModuleInstance(
+        "trivial", children=tuple(ModuleInstance(i.name) for i in iter_instruments(built))
+    )
+    program = build_integrity_program(graph, root)
+    verilog = _inserted(fixtures_dir, yosys_command, "trivial", PhysicalGraph(chain=inserted))
+
+    result = check_integrity(
+        program,
+        _observed_tdo(fixtures_dir, iverilog_command, vvp_command, "trivial", verilog, program),
+    )
+
+    assert not result.passed
     assert result.failures[0].test == first_failure
