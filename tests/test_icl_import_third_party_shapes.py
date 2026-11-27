@@ -348,6 +348,30 @@ Module Top {
     _round_trips(tmp_path, graph, root, icl_parser_module)
 
 
+def test_registers_in_series_in_a_scan_mux_arm_are_always_on_slots_of_the_arm(tmp_path, icl_parser_module):
+    """A ScanMux arm holding two registers in series is a nested chain of always-on slots; an
+    arm holding one register has it as its instrument."""
+    top = """
+Module Top {
+    ScanInPort tdi;
+    ScanOutPort tdo { Source ctl.so; }
+    Instance a Of Reg8 { InputPort si = tdi; }
+    Instance b Of Ctl4 { InputPort si = a.so; }
+    Instance c Of Reg8 { InputPort si = tdi; }
+    ScanMux m SelectedBy ctl.q { 2'b00 : tdi; 2'b01 : b.so; 2'b10 : c.so; }
+    Instance ctl Of Sel2 { InputPort si = m; }
+}
+"""
+    graph, root = _import(tmp_path, top, icl_parser_module)
+    assert graph == PhysicalGraph(chain=(
+        ScanMuxNode("m", select_width=2, arms=(
+            ScanArm(values=(1,), nested=(_read("a", 8), _write("b", 4))),
+            ScanArm(values=(2,), instrument=_read("c", 8)),
+        )),
+    ))
+    _round_trips(tmp_path, graph, root, icl_parser_module)
+
+
 # -- controls: near misses each recognizer must reject ----------------------------------------
 
 CHIP_WITH_ACCESS_LINK = """
@@ -393,6 +417,25 @@ def test_control_a_parameter_defined_twice(tmp_path, icl_parser_module):
         "    ScanOutPort tdo { Source g2.so; }\n    Parameter n = 1;\n    Parameter n = 2;\n",
     )
     with pytest.raises(IclImportError, match=f"^{INVALID_ICL}: Parameter n is defined more than once in module Top"):
+        _import(tmp_path, top, icl_parser_module)
+
+
+def test_control_a_register_between_a_scan_mux_and_its_select_register(tmp_path, icl_parser_module):
+    """A register may sit anywhere on the path as an always-on slot, but a ScanMux is a slot
+    only with its own select register right after it: here ``r`` sits between ``m`` and
+    ``ctl``, the register that selects it."""
+    top = """
+Module Top {
+    ScanInPort tdi;
+    ScanOutPort tdo { Source ctl.so; }
+    Instance a Of Reg8 { InputPort si = tdi; }
+    Instance b Of Ctl4 { InputPort si = tdi; }
+    ScanMux m SelectedBy ctl.q { 2'b00 : tdi; 2'b01 : a.so; 2'b10 : b.so; }
+    Instance r Of Reg8 { InputPort si = m; }
+    Instance ctl Of Sel2 { InputPort si = r.so; }
+}
+"""
+    with pytest.raises(IclImportError, match=f"^{FOREIGN_SELECT}: 'm' is selected by 'ctl.R'$"):
         _import(tmp_path, top, icl_parser_module)
 
 
