@@ -202,12 +202,10 @@ def stage_open_sequence(
     round of just ``{"sib_outer": 1}``, explicitly closing ``sib_inner``. When ``currently_
     open`` already satisfies the whole target (``[]`` returned), nothing is ever explicitly
     addressed either way, so anything else that happened to be open (like ``sib_inner`` here)
-    silently stays open rather than being reset. No existing caller passes a non-default
-    ``currently_open`` to a ``target_open`` that names a hierarchy node with open descendants
-    it doesn't also name (confirmed by grep), so nothing today depends on the old
-    reset-everything-not-named behavior; this is accepted here rather than adding machinery no
-    caller yet needs, mirroring this function's own existing precedent for the same kind of
-    choice (the mux-ancestor-conflict case two paragraphs below).
+    silently stays open rather than being reset. ``PDLInterpreter.iApply`` passes such a
+    target for an always-on target in a SIB's segment (its path ends at that SIB) and keeps
+    what stays open: its held values give a WRITE register left open this way its committed
+    value back on every scan through it. No caller needs the rest reset.
 
     Also correct for closing: a currently-open slot that isn't in the final required set is
     simply never included at any round (closing has no physical-existence constraint, unlike
