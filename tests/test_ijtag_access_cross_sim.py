@@ -9,6 +9,12 @@ real_signal.v with a WRITE instrument driving ``ctrl_in`` (``status_out`` shows 
 clock later), against TapModel(ijtag_access_opcode) with the network registered under
 IJTAG_ACCESS; each run ends with an IJTAG_ACCESS readout scan, so the network's state is compared
 too. A random walk then compares every TCK cycle.
+
+The always-on cases run the same checks on a network with always-on WRITE registers, which have
+no SIB of their own: one at the top level, which commits on every Update-DR of a network scan,
+one in a SIB's segment and one in a mux arm's nested chain. Its design is control_bus.v, and
+``test_sib_insert_always_on_cross_sim._cross_simulate`` compares the RTL with the model on every
+cycle, each WRITE register's driven value included.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from pathlib import Path
 import pytest
 from bsdl_reader import parse_bsdl
 from tdo_trace import model_tdo, tdo_bit
+from test_sib_insert_always_on_cross_sim import _cross_simulate, _insert, _read, _write
 from test_sib_insert_extest_select_cross_sim import (
     _ALL_ONES,
     _SPECS,
@@ -33,6 +40,7 @@ from test_tap_integrity_cross_sim import _observed_tdo
 
 from warptap.bsdl_emit import to_bsdl
 from warptap.icl_emit import to_icl
+from warptap.icl_model import ScanArm, ScanMuxNode, SibNode
 from warptap.netlist import Netlist
 from warptap.pipeline import insert_test_access
 from warptap.sib_insert import SibInsertError, insert_sib_network
@@ -41,6 +49,7 @@ from warptap.sib_plan import build_sib_plan
 from warptap.sim_io import run_verilog_testbench
 from warptap.tap_fsm import TapState, next_state
 from warptap.tap_integrity import build_integrity_program, check_integrity, select_instruction
+from warptap.tap_ir import GotoState, ShiftDR, bits_from_int
 from warptap.tap_ir_play import play, to_cycles
 from warptap.tap_ir_svf import to_svf
 from warptap.tap_model import (
@@ -330,3 +339,126 @@ def test_with_every_default_the_tap_bsdl_icl_and_patterns_agree(
     result = check_integrity(program, observed)
     assert result.passed, result.failures
     assert result.compared > 200
+
+
+# --- always-on WRITE registers -------------------------------------------------------------------
+
+_AON_SCAN_BITS = 16  # longer than the fully open always-on network, 14 bits
+_AON_ALL_ONES = (1 << _AON_SCAN_BITS) - 1
+
+
+def _aon_dr_scan(tdi: int) -> list:
+    return [
+        GotoState(TapState.SHIFT_DR),
+        ShiftDR(_AON_SCAN_BITS, tdi=tdi),
+        GotoState(TapState.RUN_TEST_IDLE),
+    ]
+
+
+_AON_READOUT = _select(OPCODE_IJTAG_ACCESS) + _aon_dr_scan(0)
+
+
+def _aon_chain() -> tuple:
+    """Always-on WRITE registers at the top level (aon_top), in sib_h's segment (aon_seg) and in
+    the nested chain of mux_a's arm 3 (aon_arm), each driving bits of control_bus.v's ctrl_in,
+    beside always-on READ stubs. 3 is the value an all-ones scan shifts into mux_a's select
+    register."""
+    return (
+        _write("aon_top", 0, 1),
+        SibNode("sib_h", None, nested=(_write("aon_seg", 2, 3), _read("seg_r", 2, 0b10))),
+        ScanMuxNode("mux_a", 2, arms=(
+            ScanArm((1,), instrument=_read("m1", 1, 1)),
+            ScanArm((3,), nested=(_write("aon_arm", 4, 5), _read("arm_r", 1, 1))),
+        )),
+        _read("aon_tail", 2, 0b01),
+    )
+
+
+@pytest.fixture(scope="module")
+def aon_inserted(fixtures_dir, yosys_command):
+    """control_bus.v with the always-on network inserted with the defaults."""
+    return _insert(fixtures_dir, yosys_command, _aon_chain())
+
+
+@pytest.mark.parametrize(
+    "loaded",
+    [_select(OPCODE_EXTEST), _select(OPCODE_SAMPLE_PRELOAD), [], _select(_BYPASS)],
+    ids=["extest", "sample_preload", "idcode_after_reset", "bypass"],
+)
+def test_dr_scans_under_board_instructions_leave_always_on_writes_alone(
+    loaded, aon_inserted, fixtures_dir, iverilog_command, vvp_command
+):
+    """Under IJTAG_ACCESS two all-ones DR scans commit 1s into every always-on WRITE register
+    (the next test). Under EXTEST, SAMPLE/PRELOAD, IDCODE or BYPASS they commit nothing: every
+    WRITE register drives 0 on every cycle, and the readout finds the network as the reset left
+    it, aon_tail's 0b01, last bit first, then 0s (aon_top 0, mux_a bypassed, sib_h closed)."""
+    ops = loaded + _aon_dr_scan(_AON_ALL_ONES) + _aon_dr_scan(_AON_ALL_ONES) + _AON_READOUT
+
+    run = _cross_simulate(
+        aon_inserted, [("ops", ops)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    assert {tuple(row.values()) for row in run.committed} == {(0, 0, 0)}
+    assert run.observed[-1] == 0b10
+    if loaded:
+        assert run.samples[len(to_cycles(loaded))].tap[1] == _BYPASS  # Update-IR loaded BYPASS
+
+
+def test_the_same_scans_under_ijtag_access_commit_always_on_writes(
+    aon_inserted, fixtures_dir, iverilog_command, vvp_command
+):
+    """Positive control. The first all-ones scan, through the closed network, commits 1s into
+    aon_top, opens sib_h and puts mux_a on arm 3. The second, through all of it, commits 1s into
+    aon_top again, and into aon_seg and aon_arm, whose segments stay live across it. The
+    readout's 0s commit into aon_top alone: they close sib_h and bypass mux_a, edges the other
+    two don't commit on."""
+    ijtag = _select(OPCODE_IJTAG_ACCESS)
+    first = ijtag + _aon_dr_scan(_AON_ALL_ONES)
+    second = first + _aon_dr_scan(_AON_ALL_ONES)
+
+    run = _cross_simulate(
+        aon_inserted, [("ops", second + _AON_READOUT)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    assert run.samples[len(to_cycles(ijtag))].tap[1] == OPCODE_IJTAG_ACCESS
+    assert run.committed[len(to_cycles(first))] == {"aon_top": 0b11, "aon_seg": 0, "aon_arm": 0}
+    assert run.committed[len(to_cycles(second))] == {
+        "aon_top": 0b11, "aon_seg": 0b11, "aon_arm": 0b11,
+    }
+    assert run.committed[-1] == {"aon_top": 0, "aon_seg": 0b11, "aon_arm": 0b11}
+    # The readout, TDO end first: aon_tail (0b01), mux_a's select register (3), arm 3's chain
+    # (arm_r, aon_arm), sib_h's bit (open), sib_h's segment (seg_r 0b10, aon_seg), aon_top,
+    # then two of the readout's own 0s.
+    assert bits_from_int(run.observed[-1], _AON_SCAN_BITS) == (
+        [0, 1] + [1, 1] + [1] + [1, 1] + [1] + [1, 0] + [1, 1] + [1, 1] + [0, 0]
+    )
+
+
+def test_test_logic_reset_deselects_ijtag_access_for_always_on_writes(
+    aon_inserted, fixtures_dir, iverilog_command, vvp_command
+):
+    """Five TMS=1 cycles reload IDCODE (no TRST pulse), so the all-ones scan after them, which
+    under IJTAG_ACCESS would commit into all three always-on WRITE registers, commits nothing:
+    aon_top keeps the 0b11 the scan before the reset committed, and aon_seg and aon_arm stay 0.
+    Test-Logic-Reset doesn't reset the network either: the readout finds sib_h open and mux_a
+    on arm 3."""
+    before = _select(OPCODE_IJTAG_ACCESS) + _aon_dr_scan(_AON_ALL_ONES)
+    tms_reset = [(tms, tdi, 1, 1) for tms, tdi in _TMS_RESET]
+    after = _aon_dr_scan(_AON_ALL_ONES) + _AON_READOUT
+
+    run = _cross_simulate(
+        aon_inserted, [("ops", before), ("raw", tms_reset), ("ops", after)],
+        fixtures_dir, iverilog_command, vvp_command,
+    )
+
+    reset_start = len(to_cycles(before))
+    assert run.samples[reset_start].tap[1] == OPCODE_IJTAG_ACCESS  # loaded going in
+    assert run.samples[reset_start + len(tms_reset)].tap[1] == OPCODE_IDCODE
+    assert {tuple(row.values()) for row in run.committed[reset_start:-1]} == {(0b11, 0, 0)}
+    # The readout, TDO end first: aon_tail, mux_a's select register (3), arm_r and aon_arm (0),
+    # sib_h's bit (open), seg_r and aon_seg (0), aon_top (0b11), two of the readout's 0s. Its
+    # own Update-DR commits its 0s into aon_top.
+    assert bits_from_int(run.observed[-1], _AON_SCAN_BITS) == (
+        [0, 1] + [1, 1] + [1] + [0, 0] + [1] + [1, 0] + [0, 0] + [1, 1] + [0, 0]
+    )
+    assert run.committed[-1] == {"aon_top": 0, "aon_seg": 0, "aon_arm": 0}
