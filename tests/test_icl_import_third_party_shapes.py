@@ -1,8 +1,9 @@
 """ICL import of networks written the way other tools and authors write them, not the way
 :mod:`warptap.icl_emit` does: other module and port names, wrapper instances, sub-network
-modules, a select register in an instance of its own, ``[MSB:0]`` registers. Each recognized
-shape is checked against the graph it should give and re-imported through :func:`to_icl`; each
-recognizer has a control, a near miss it must reject, with the reason pinned.
+modules, a select register in an instance of its own, ``[MSB:0]`` registers, registers with no
+SIB or ScanMux of their own (always on). Each recognized shape is checked against the graph it
+should give and re-imported through :func:`to_icl`; each recognizer has a control, a near miss
+it must reject, with the reason pinned.
 
 The ICL is written here, in this file: small modules in the style of IEEE 1687's examples, none
 of it taken from a benchmark set.
@@ -24,8 +25,6 @@ from warptap.icl_import import (
     NOT_A_TREE,
     NOT_ELABORATED,
     PARTIAL_REGISTER,
-    REGISTER_OUTSIDE_SLOT,
-    REGISTERS_IN_SERIES,
     SIB_OPENS_ON_ZERO,
     SIB_REGISTER_BEFORE_MUX,
     TOO_FEW_ARMS,
@@ -293,6 +292,62 @@ Module Top {
     assert [slot.instrument for slot in graph.chain] == [_read("up", 8), _read("down", 8)]
 
 
+def test_a_register_on_the_top_level_path_is_an_always_on_slot(tmp_path, icl_parser_module):
+    """A register on the path with no SIB or ScanMux of its own, here before a SIB in the top
+    module's chain: an always-on slot, on the path whenever the network is."""
+    top = """
+Module Top {
+    ScanInPort tdi;
+    ScanOutPort tdo { Source g.so; }
+    Instance r Of Reg8 { InputPort si = tdi; }
+    Instance g Of Gate { InputPort si = r.so; InputPort ret = c.so; }
+    Instance c Of Ctl4 { InputPort si = g.out; }
+}
+"""
+    graph, root = _import(tmp_path, top, icl_parser_module)
+    assert graph == PhysicalGraph(chain=(_read("r", 8), SibNode("g", instrument=_write("c", 4))))
+    assert [c.name for c in root.children] == ["r", "c"]
+    _round_trips(tmp_path, graph, root, icl_parser_module)
+
+
+def test_registers_in_series_behind_one_sib_are_always_on_slots_of_its_segment(tmp_path, icl_parser_module):
+    """Two registers in series in one SIB's segment, as in an IEEE 1500 wrapper: a nested chain,
+    each register on the path whenever the SIB is open."""
+    top = """
+Module Top {
+    ScanInPort tdi;
+    ScanOutPort tdo { Source g.so; }
+    Instance g Of Gate { InputPort si = tdi; InputPort ret = r2.so; }
+    Instance r1 Of Reg8 { InputPort si = g.out; }
+    Instance r2 Of Ctl4 { InputPort si = r1.so; }
+}
+"""
+    graph, root = _import(tmp_path, top, icl_parser_module)
+    assert graph == PhysicalGraph(chain=(
+        SibNode("g", None, nested=(_read("r1", 8), _write("r2", 4))),
+    ))
+    _round_trips(tmp_path, graph, root, icl_parser_module)
+
+
+def test_a_register_beside_a_sib_in_a_segment_is_an_always_on_slot(tmp_path, icl_parser_module):
+    """A SIB's segment holding a SIB and, after it, a register with no SIB of its own."""
+    top = """
+Module Top {
+    ScanInPort tdi;
+    ScanOutPort tdo { Source g.so; }
+    Instance g Of Gate { InputPort si = tdi; InputPort ret = r.so; }
+    Instance inner Of Gate { InputPort si = g.out; InputPort ret = c.so; }
+    Instance c Of Ctl4 { InputPort si = inner.out; }
+    Instance r Of Reg8 { InputPort si = inner.so; }
+}
+"""
+    graph, root = _import(tmp_path, top, icl_parser_module)
+    assert graph == PhysicalGraph(chain=(
+        SibNode("g", None, nested=(SibNode("inner", instrument=_write("c", 4)), _read("r", 8))),
+    ))
+    _round_trips(tmp_path, graph, root, icl_parser_module)
+
+
 # -- controls: near misses each recognizer must reject ----------------------------------------
 
 CHIP_WITH_ACCESS_LINK = """
@@ -338,51 +393,6 @@ def test_control_a_parameter_defined_twice(tmp_path, icl_parser_module):
         "    ScanOutPort tdo { Source g2.so; }\n    Parameter n = 1;\n    Parameter n = 2;\n",
     )
     with pytest.raises(IclImportError, match=f"^{INVALID_ICL}: Parameter n is defined more than once in module Top"):
-        _import(tmp_path, top, icl_parser_module)
-
-
-def test_control_a_register_on_the_path_outside_any_slot(tmp_path, icl_parser_module):
-    """An always-on register: on the scan path, but not behind a SIB or ScanMux."""
-    top = """
-Module Top {
-    ScanInPort tdi;
-    ScanOutPort tdo { Source g.so; }
-    Instance r Of Reg8 { InputPort si = tdi; }
-    Instance g Of Gate { InputPort si = r.so; InputPort ret = c.so; }
-    Instance c Of Ctl4 { InputPort si = g.out; }
-}
-"""
-    with pytest.raises(IclImportError, match=f"^{REGISTER_OUTSIDE_SLOT}: 'r.R' sits in the top"):
-        _import(tmp_path, top, icl_parser_module)
-
-
-def test_control_two_registers_in_series_behind_one_sib(tmp_path, icl_parser_module):
-    top = """
-Module Top {
-    ScanInPort tdi;
-    ScanOutPort tdo { Source g.so; }
-    Instance g Of Gate { InputPort si = tdi; InputPort ret = r2.so; }
-    Instance r1 Of Reg8 { InputPort si = g.out; }
-    Instance r2 Of Reg8 { InputPort si = r1.so; }
-}
-"""
-    with pytest.raises(IclImportError, match=f"^{REGISTERS_IN_SERIES}: 'r1.R', 'r2.R' in SIB 'g'"):
-        _import(tmp_path, top, icl_parser_module)
-
-
-def test_control_a_register_beside_a_sib_in_a_segment(tmp_path, icl_parser_module):
-    """A segment holding a SIB and a bare register: the register is outside any slot."""
-    top = """
-Module Top {
-    ScanInPort tdi;
-    ScanOutPort tdo { Source g.so; }
-    Instance g Of Gate { InputPort si = tdi; InputPort ret = r.so; }
-    Instance inner Of Gate { InputPort si = g.out; InputPort ret = c.so; }
-    Instance c Of Ctl4 { InputPort si = inner.out; }
-    Instance r Of Reg8 { InputPort si = inner.so; }
-}
-"""
-    with pytest.raises(IclImportError, match=f"^{REGISTER_OUTSIDE_SLOT}: 'r.R' in SIB 'g'"):
         _import(tmp_path, top, icl_parser_module)
 
 

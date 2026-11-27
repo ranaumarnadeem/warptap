@@ -21,11 +21,12 @@ its own (``itc16_import_worker.py``) with a timeout of :data:`TIMEOUT` seconds
 (``WARPTAP_ITC16_TIMEOUT`` overrides it). The networks in :data:`SLOW` take minutes to parse and
 are marked ``slow`` (``-m "not slow"`` leaves them out).
 
-**What an import is checked against**: the counts in :data:`EXPECTED`, taken from a structural
-walk of the ICL made separately from the importer, and the parser's own inventory of the
-elaborated design (every scan register, its bits, every ScanMux), which must be accounted for
-exactly once; the first and last top-level slot, read off the top module by hand; and a round
-trip, emitted by ``to_icl`` and imported again.
+**What an import is checked against**: the counts in :data:`EXPECTED` (SIBs, ScanMux slots,
+instruments and how many of them are always on, register bits, nesting depth), taken from a
+structural walk of the ICL made separately from the importer, and the parser's own inventory of
+the elaborated design (every scan register, its bits, every ScanMux), which must be accounted
+for exactly once; the first and last top-level slot, read off the top module by hand; and a
+round trip, emitted by ``to_icl`` and imported again.
 """
 
 from __future__ import annotations
@@ -43,8 +44,6 @@ from warptap.icl_import import (
     FOREIGN_SELECT,
     INVALID_ICL,
     NOT_ELABORATED,
-    REGISTER_OUTSIDE_SLOT,
-    REGISTERS_IN_SERIES,
     REJECTION_REASONS,
     SIB_REGISTER_BEFORE_MUX,
 )
@@ -63,9 +62,10 @@ class Imports(NamedTuple):
     instruments: int
     bits: int  # every register bit: a SIB's one, a ScanMux's select register, the instruments'
     depth: int  # how deep SIBs and ScanMux slots nest
-    first: str  # the top-level slot nearest the scan-in
+    first: str  # the top-level slot nearest the scan-in (an always-on instrument by its name)
     last: str  # the top-level slot nearest the scan-out
     scan_muxes: int = 0
+    always_on: int = 0  # of the instruments, those directly in a chain, with no select bit
 
 
 class Rejected(NamedTuple):
@@ -74,24 +74,6 @@ class Rejected(NamedTuple):
 
 
 EXPECTED = {
-    # always-on registers: a scan register on the path outside any SIB or ScanMux, or beside
-    # other elements in a SIB's segment (the model has no slot for one)
-    "Advanced/N132D4": Rejected(REGISTER_OUTSIDE_SLOT, "'R128.reg8.SR' sits in the top module's chain"),
-    "Advanced/N17D3": Rejected(REGISTER_OUTSIDE_SLOT, "'R13t.reg8.SR' in SIB 'SIB13'"),
-    "Advanced/N32D6": Rejected(REGISTER_OUTSIDE_SLOT, "'R31.reg8.SR' sits in the top module's chain"),
-    "Advanced/N73D14": Rejected(
-        REGISTER_OUTSIDE_SLOT, "'R72t.reg8.SR', 'R71.reg8.SR', 'R70.reg8.SR' in SIB 'SIB72'"
-    ),
-    "Advanced/NE1200P430": Rejected(REGISTER_OUTSIDE_SLOT, "'R1199.reg8.SR' sits in the top module's chain"),
-    "Advanced/NE600P150": Rejected(REGISTER_OUTSIDE_SLOT, "'R598.reg8.SR' sits in the top module's chain"),
-    # several registers in series behind one SIB
-    "Basic/TreeBalanced": Rejected(REGISTERS_IN_SERIES, "'m6.wrpIn.SR', 'm6.wrpOut.SR' in SIB 'm6__sibWrp'"),
-    "Basic/TreeUnbalanced": Rejected(
-        REGISTERS_IN_SERIES, "'M0.wrpIn.reg.SR', 'M0.wrpOut.reg.SR', 'M0.wrpCntrl.reg.SR' in SIB 'sib0'"
-    ),
-    "Classic/p22810": Rejected(
-        REGISTERS_IN_SERIES, "'m1.m2.wrpIn.reg.SR', 'm1.m2.wrpOut.reg.SR' in SIB 'm1__sibM2'"
-    ),
     # a ScanMux whose select register is not right after it: an SCB elsewhere on the path, on
     # another chain (FlexScan's mask chain), or part of a wider register
     "Advanced/FlexScan": Rejected(FOREIGN_SELECT, "'SC0.SMux' is selected by 'SC0.scbMask.SR'"),
@@ -116,6 +98,39 @@ EXPECTED = {
     # imports: SIB networks
     "Classic/q12710": Imports(sibs=27, instruments=23, bits=26189, depth=2, first="sibIn", last="sibM4"),
     "Classic/t512505": Imports(sibs=159, instruments=128, bits=77005, depth=2, first="sibIn", last="sibM31"),
+    # imports: SIB and ScanMux networks with always-on registers, in the top module's chain or
+    # beside SIBs and ScanMuxes in a SIB's segment or an arm
+    "Advanced/N17D3": Imports(
+        sibs=7, instruments=27, bits=479, depth=4, first="SCB16", last="SIB4", scan_muxes=8, always_on=10
+    ),
+    "Advanced/N32D6": Imports(
+        sibs=13, instruments=44, bits=96158, depth=4, first="R31", last="SIB1", scan_muxes=10, always_on=20
+    ),
+    "Advanced/N73D14": Imports(
+        sibs=29, instruments=90, bits=218869, depth=12, first="SIB72", last="SIB0", scan_muxes=17, always_on=50
+    ),
+    "Advanced/N132D4": Imports(
+        sibs=39, instruments=172, bits=2991, depth=5, first="SCB131", last="R0", scan_muxes=40, always_on=83
+    ),
+    "Advanced/NE600P150": Imports(
+        sibs=207, instruments=793, bits=28250, depth=78, first="SIB599", last="SIB535", scan_muxes=194,
+        always_on=388,
+    ),
+    "Advanced/NE1200P430": Imports(
+        sibs=381, instruments=1629, bits=108148, depth=127, first="R1199", last="SIB1193", scan_muxes=430,
+        always_on=742,
+    ),
+    # imports: SIB networks with several registers in series behind one SIB (IEEE 1500 wrapper
+    # registers), always on in that SIB's segment
+    "Basic/TreeBalanced": Imports(
+        sibs=49, instruments=44, bits=5551, depth=7, first="sib0", last="sib0", always_on=16
+    ),
+    "Basic/TreeUnbalanced": Imports(
+        sibs=28, instruments=35, bits=41887, depth=11, first="sib0", last="sib1", always_on=26
+    ),
+    "Classic/p22810": Imports(
+        sibs=270, instruments=254, bits=30098, depth=2, first="sibIn", last="sibM28", always_on=12
+    ),
 }
 """Network directory under ``ICL/`` -> what ``import_icl`` does with it."""
 
@@ -206,9 +221,8 @@ def test_network(corpus, network):
 
     assert result["outcome"] == "imports", result
     shape, parser = result["shape"], result["parser_inventory"]
-    assert (shape["sibs"], shape["scan_muxes"], shape["instruments"], shape["bits"], shape["depth"]) == (
-        expected.sibs, expected.scan_muxes, expected.instruments, expected.bits, expected.depth
-    )
+    counts = ("sibs", "scan_muxes", "instruments", "always_on", "bits", "depth")
+    assert tuple(shape[key] for key in counts) == tuple(getattr(expected, key) for key in counts)
     # every scan register and ScanMux the parser elaborated is in the graph, once
     assert shape["sibs"] + shape["scan_muxes"] + shape["instruments"] == parser["registers"]
     assert shape["bits"] == parser["bits"]
