@@ -66,6 +66,11 @@ Update-IR or Update-DR, half a TCK period after IEEE 1149.1's falling edge in th
 file's `DESIGN_WARNING` says so: a tester that stops TCK in Update-DR sees the new outputs only
 at the next rising edge.
 
+A [two-state plan](insertion.md#two-state-outputs-and-a-network-on-the-same-tap) is described the
+same way, each output bit one `BC_2` cell with function `output2`. A design with an IJTAG network
+on the same TAP takes `ijtag_network=True`: the file declares the boundary register for EXTEST,
+SAMPLE and PRELOAD, and IJTAG_ACCESS at `ijtag_access_opcode` (default `1100`).
+
 ::: warptap.bsdl_emit
     options:
       members: [BsdlEmitError, to_bsdl]

@@ -9,6 +9,13 @@ involved here; the impure surgery that actually inserts cells into a netlist liv
 **Cell numbers count from TDI.** Cell 0 is the first cell after TDI, the order the chain is
 built in. BSDL numbers the other way, cell 0 nearest TDO;
 :func:`warptap.bsdl_emit.to_bsdl` renumbers.
+
+**Two output styles** (:data:`OUTPUT_STYLES`). ``"three_state"``, the default, gives each
+output or inout bit a control cell and a driven cell, and the pin a tri-state driver.
+``"two_state"`` gives each output bit one cell and no tri-state driver at all: the pin is
+driven through a mode mux of its own, always. It suits a flow that can't hold tri-state
+logic (a two-valued simulator, say), and it is the style a design with an IJTAG network on
+the same TAP uses. It can't serve an inout.
 """
 
 from __future__ import annotations
@@ -19,8 +26,12 @@ from typing import NamedTuple
 from warptap.netlist import Module
 
 
+OUTPUT_STYLES = ("three_state", "two_state")
+
+
 class BsrFunction(enum.Enum):
     INPUT = "input"
+    OUTPUT2 = "output2"  # a two-state output: output_style="two_state"
     OUTPUT3 = "output3"
     CONTROL = "control"
     INTERNAL = "internal"  # reserved for BSDL-schema completeness; v1 never emits this
@@ -71,6 +82,7 @@ class BsrPlan(NamedTuple):
     # Every top-level port of the module the plan was built from, skipped ones included, in
     # declaration order: what a BSDL port list declares (:func:`warptap.bsdl_emit.to_bsdl`).
     ports: tuple[BsrPort, ...] = ()
+    output_style: str = "three_state"  # one of OUTPUT_STYLES
 
 
 def build_bsr_plan(
@@ -78,6 +90,7 @@ def build_bsr_plan(
     *,
     clock_ports: frozenset[str] = frozenset(),
     excluded_ports: frozenset[str] = frozenset(),
+    output_style: str = "three_state",
 ) -> BsrPlan:
     """Walk ``module``'s top-level ports (declaration order; see ``Module.ports()``)
     and build the BSR cell list: one cell per input bit, and a control cell then a driven
@@ -111,7 +124,17 @@ def build_bsr_plan(
     an IEEE mandate, a de facto convention worth matching so warptap's own output
     looks normal to any real boundary-scan tool. Each bit of a multi-bit output gets its
     own control cell: an inout bus's bits can each have their own enable.
+
+    With ``output_style="two_state"`` an output bit gets a single ``BC_2`` cell
+    (:attr:`BsrFunction.OUTPUT2`) and no control cell; an inout raises ValueError (exclude it,
+    or use the three-state style). Anything not in :data:`OUTPUT_STYLES` raises ValueError.
     """
+    if output_style not in OUTPUT_STYLES:
+        raise ValueError(
+            f"output_style must be one of {', '.join(repr(s) for s in OUTPUT_STYLES)}, "
+            f"got {output_style!r}"
+        )
+    two_state = output_style == "two_state"
     skip = clock_ports | excluded_ports
     cells: list[BsrCell] = []
     skipped: list[str] = []
@@ -130,6 +153,11 @@ def build_bsr_plan(
                 "(expected 'input', 'output', or 'inout')"
             )
 
+        if two_state and port.direction == "inout":
+            raise ValueError(
+                f"a two-state boundary register can't serve inout port {port.name!r}: exclude "
+                "it, or use output_style='three_state'"
+            )
         bits = (
             [bsr_port.hdl_bit(p) for p in range(bsr_port.width)] if bsr_port.is_vector else [None]
         )
@@ -137,6 +165,12 @@ def build_bsr_plan(
             if port.direction == "input":
                 cells.append(
                     BsrCell(cell_number, "BC_1", port.name, BsrFunction.INPUT, 0, None, bit)
+                )
+                cell_number += 1
+                continue
+            if two_state:
+                cells.append(
+                    BsrCell(cell_number, "BC_2", port.name, BsrFunction.OUTPUT2, 0, None, bit)
                 )
                 cell_number += 1
                 continue
@@ -156,4 +190,6 @@ def build_bsr_plan(
             )
             cell_number += 1
 
-    return BsrPlan(cells=cells, skipped_ports=skipped, ports=tuple(ports))
+    return BsrPlan(
+        cells=cells, skipped_ports=skipped, ports=tuple(ports), output_style=output_style
+    )
