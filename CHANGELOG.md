@@ -5,6 +5,32 @@ implementation stage.
 
 ## [Unreleased]
 
+Every addition is opt-in: insertions that don't ask for it build the same netlists, BSDL and
+integrity programs as 0.0.7 (`tests/test_existing_insertions_unchanged.py`).
+
+### Added
+
+- **Two-state boundary outputs** (`build_bsr_plan(..., output_style="two_state")`): one `BC_2`
+  cell per output bit (`BsrFunction.OUTPUT2`), no control cell and no tri-state buffer. Each
+  output's mode mux is a cell of its own (`warptap_bsr_<n>_mode`, module `bsr_mode_mux`) on the
+  functional path, the instruction decode and gated strobes are in one module
+  (`warptap_bsr_decode`, `bsr_decode`), and the output cell (`bc2_output2`) captures the pin
+  side of its mux. An inout is refused.
+- **A boundary register and an IJTAG network on one TAP**: `insert_bsr(..., graph=,
+  ijtag_access_opcode=, chip_reset=, chip_reset_active_low=)` with a two-state plan. The TAP is
+  `tap_core_access`: IJTAG_ACCESS selects the network alone, EXTEST, SAMPLE and PRELOAD keep the
+  boundary register. A WRITE instrument on a port the register serves is refused.
+- `TapModel(has_boundary=)` and `decode_instruction(has_boundary=)` for that TAP;
+  `warptap.bsr_model.TwoStateBoundaryRegister`.
+- **BSDL**: `output2` cells for a two-state plan, and `to_bsdl(..., ijtag_network=True)` for the
+  shared TAP (the boundary register for EXTEST/SAMPLE/PRELOAD, IJTAG_ACCESS beside it). Read back
+  by `tests/bsdl_grammar.py`, a reader written from the BSDL grammar that shares no code with the
+  emitter, and driven into the inserted RTL with nothing but the file.
+- **Integrity program version 2** for a boundary design (`build_integrity_program(...,
+  boundary=plan)`, `TapConfig(has_boundary=True)`): input pins to drive and output pins to check,
+  per TCK period, and the `boundary_*` tests; `check_integrity(..., observed_pins)`. Version 1
+  programs are unchanged.
+
 ## [0.0.7] - 2026-11-22
 
 ### Behavior changes

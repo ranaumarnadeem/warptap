@@ -11,6 +11,13 @@ BIDIR/BC_7 cells reuse the target design's own existing tri-state driver for the
 constant ``"z"``: confirmed empirically that Yosys's default ``proc`` lowering of the standard
 ``assign io = enable ? drive_val : 1'bz;`` idiom produces exactly this shape, *not* a dedicated
 ``$tribuf`` cell (which only appears from passes this project's ingest pipeline doesn't run).
+
+**Two-state plans** (``build_bsr_plan(output_style="two_state")``) are inserted by
+:func:`_insert_two_state`: no tri-state driver, one ``bc2_output2`` cell per output bit with a
+``bsr_mode_mux`` of its own on the pin, and the instruction decode in one ``bsr_decode``
+module instead of gates in the design. Only such a design can carry an IJTAG network on the
+same TAP (``insert_bsr``'s ``graph``): the network gets IJTAG_ACCESS, in the ``tap_core_access``
+TAP, and EXTEST, SAMPLE and PRELOAD keep the boundary register.
 """
 
 from __future__ import annotations
@@ -19,25 +26,41 @@ from pathlib import Path
 
 from warptap.bsr_plan import BsrFunction, BsrPlan
 from warptap.errors import WarptapError
+from warptap.icl_model import InstrumentDirection, PhysicalGraph
 from warptap.netlist import Bit, Module, Netlist, PortInfo
-from warptap.sib_insert import _import_tap_core
+from warptap.sib_insert import (
+    _BC1_SHIFT_ONLY_SYNC,
+    _INSTRUMENT_WRITE,
+    _INSTRUMENT_WRITE_CLR,
+    _SIB_CELL,
+    _TCK_RESET_SYNC,
+    _import_tap_core,
+    _insert_chain,
+    _instruments,
+)
 from warptap.tap_model import (
     DEFAULT_TDO_DRIVE,
     IDCODE_VALUE,
+    OPCODE_IJTAG_ACCESS,
     OPCODE_SAMPLE_PRELOAD,
     check_tdo_drive,
     idcode_value_error,
+    ijtag_access_opcode_error,
     tap_core_parameters_error,
 )
-from warptap.tap_ports import TCK, TDI, TMS, TRST_N, add_tdo_pin
-from warptap.yosys_io import ingest
+from warptap.tap_ports import TCK, TDI, TMS, TRST_N, TOP_LEVEL_JTAG_PORTS, add_tdo_pin
+from warptap.yosys_io import ingest, ingest_with_params
 
 _RTL_DIR = Path(__file__).resolve().parent / "rtl"
 
 _TAP_CORE = "tap_core"
+_TAP_CORE_ACCESS = "tap_core_access"
 _BC1_SHIFT_ONLY = "bc1_shift_only"
 _BC1_FULL = "bc1_full"
 _BC7_BIDIR = "bc7_bidir"
+_BC2_OUTPUT2 = "bc2_output2"
+_MODE_MUX = "bsr_mode_mux"
+_DECODE = "bsr_decode"
 
 
 class BsrInsertError(WarptapError):
@@ -129,6 +152,10 @@ def insert_bsr(
     yosys_command: str | None = None,
     tdo_drive: str = DEFAULT_TDO_DRIVE,
     idcode_value: int = IDCODE_VALUE,
+    graph: PhysicalGraph | None = None,
+    ijtag_access_opcode: int = OPCODE_IJTAG_ACCESS,
+    chip_reset: str | None = None,
+    chip_reset_active_low: bool = True,
 ) -> None:
     """Insert a TAP + boundary-scan chain into ``netlist``'s ``top`` module,
     matching ``plan`` (from ``bsr_plan.build_bsr_plan``). Adds five new top-level
@@ -160,12 +187,40 @@ def insert_bsr(
     ``idcode_value`` is the IDCODE the TAP reports, as for
     :func:`warptap.sib_insert.insert_sib_network`: a 32-bit value with bit 0 set, else
     :class:`BsrInsertError`. Give :func:`warptap.bsdl_emit.to_bsdl` the same value.
+
+    A **two-state plan** is inserted without tri-state drivers: one cell per bit, each output's
+    mode mux a cell of its own (``warptap_bsr_<n>_mode``), the instruction decode in
+    ``warptap_bsr_decode``. Its ``graph`` (:func:`~warptap.sib_plan.build_sib_plan`) puts an
+    IJTAG network on the same TAP, selected by IJTAG_ACCESS at ``ijtag_access_opcode`` alone,
+    with the network's own instruction cells and ``chip_reset``/``chip_reset_active_low``, all
+    as for :func:`~warptap.sib_insert.insert_sib_network`; describe the TAP to ``to_bsdl`` with
+    ``ijtag_network=True`` and to ``TapConfig`` with ``has_boundary=True``. A three-state plan
+    takes no ``graph``, and ``chip_reset`` needs one; a WRITE instrument can't drive a port the
+    boundary register serves (exclude it from the plan). Each of these raises
+    :class:`BsrInsertError` before the netlist is touched.
     """
     check_tdo_drive(tdo_drive)
     if problem := tap_core_parameters_error(ir_width, opcode_extest):
         raise BsrInsertError(problem)
     if problem := idcode_value_error(idcode_value):
         raise BsrInsertError(problem)
+    if graph is not None and plan.output_style != "two_state":
+        raise BsrInsertError(
+            "an IJTAG network on the boundary register's TAP needs "
+            "build_bsr_plan(output_style='two_state')"
+        )
+    if chip_reset is not None and graph is None:
+        raise BsrInsertError(
+            "chip_reset clears the IJTAG network's WRITE instruments: give a graph too"
+        )
+    if plan.output_style == "two_state":
+        _insert_two_state(
+            netlist, top, plan,
+            tdo_drive=tdo_drive, idcode_value=idcode_value, graph=graph,
+            ijtag_access_opcode=ijtag_access_opcode, chip_reset=chip_reset,
+            chip_reset_active_low=chip_reset_active_low, yosys_command=yosys_command,
+        )
+        return
     top_mod = netlist.module(top)
     port_info_by_name = {p.name: p for p in top_mod.ports()}
     port_bits_by_name = {name: p.bits for name, p in port_info_by_name.items()}
@@ -437,6 +492,300 @@ def insert_bsr(
             "capture_dr": capture_dr_bits, "shift_dr": shift_dr_bits,
             "update_dr": update_dr_bits,
             "external_dr_tdo": prev_so,  # the chain's final `so`: "wire into the TAP's DR mux"
+        },
+    )
+    top_mod.set_keep(cell_name="warptap_tap_core")
+
+
+def _import_specialized(
+    netlist: Netlist,
+    module_name: str,
+    chparams: dict[str, int],
+    *,
+    yosys_command: str | None,
+) -> None:
+    """``rtl/<module_name>.v`` with ``chparams`` baked in (none: the plain
+    :func:`_import_template`), keeping its name."""
+    if not chparams:
+        _import_template(netlist, module_name, yosys_command=yosys_command)
+        return
+    raw = ingest_with_params(
+        [_RTL_DIR / f"{module_name}.v"], module_name, chparams, yosys_command=yosys_command
+    )
+    mod = netlist.add_module(module_name, raw["modules"][module_name])
+    mod.data.get("attributes", {}).pop("top", None)
+    mod.set_module_attribute("keep_hierarchy", 1)
+    mod.set_module_attribute("keep", 1)
+
+
+def _check_two_state(
+    netlist: Netlist,
+    top: str,
+    plan: BsrPlan,
+    *,
+    graph: PhysicalGraph | None,
+    ijtag_access_opcode: int,
+    chip_reset: str | None,
+) -> None:
+    """Everything a two-state insertion refuses, before the netlist is touched."""
+    top_mod = netlist.module(top)
+    ports = {p.name: p for p in top_mod.ports()}
+    taken = [name for name in TOP_LEVEL_JTAG_PORTS if name in ports]
+    if taken:
+        raise BsrInsertError(f"{top!r} already has port(s) {taken}: it has a TAP")
+    if not plan.cells:
+        raise BsrInsertError(f"the plan has no cells: {top!r} has no pin to scan")
+    direction_of = {BsrFunction.INPUT: "input", BsrFunction.OUTPUT2: "output"}
+    for cell in plan.cells:
+        if cell.function not in direction_of:
+            raise BsrInsertError(
+                f"a two-state plan has no {cell.function.value} cell "
+                f"(cell {cell.cell_number})"
+            )
+        if cell.port_name not in ports:
+            raise BsrInsertError(f"{top!r} has no port {cell.port_name!r} for a cell")
+        port = ports[cell.port_name]
+        if port.direction != direction_of[cell.function]:
+            raise BsrInsertError(
+                f"cell {cell.cell_number} is an {cell.function.value} cell for the "
+                f"{port.direction} port {port.name!r}"
+            )
+        _bit_position(port, cell.bit)
+    if chip_reset is not None:
+        reset = ports.get(chip_reset)
+        if reset is None or reset.direction != "input" or len(reset.bits) != 1:
+            raise BsrInsertError(f"chip_reset {chip_reset!r} is not a single-bit input of {top!r}")
+    if graph is None:
+        return
+    if problem := ijtag_access_opcode_error(ijtag_access_opcode):
+        raise BsrInsertError(problem)
+    served = {cell.port_name for cell in plan.cells}
+    for instrument in _instruments(graph.chain):
+        if instrument.direction is not InstrumentDirection.WRITE:
+            continue
+        for binding in instrument.signal_bits:
+            if binding.port_name in served:
+                raise BsrInsertError(
+                    f"WRITE instrument {instrument.name!r} drives port {binding.port_name!r}, "
+                    "which the boundary register serves: exclude that port from the plan"
+                )
+
+
+def _insert_two_state(
+    netlist: Netlist,
+    top: str,
+    plan: BsrPlan,
+    *,
+    tdo_drive: str,
+    idcode_value: int,
+    graph: PhysicalGraph | None,
+    ijtag_access_opcode: int,
+    chip_reset: str | None,
+    chip_reset_active_low: bool,
+    yosys_command: str | None,
+) -> None:
+    """:func:`insert_bsr` for a two-state plan (see the module docstring)."""
+    _check_two_state(
+        netlist, top, plan, graph=graph, ijtag_access_opcode=ijtag_access_opcode,
+        chip_reset=chip_reset,
+    )
+    top_mod = netlist.module(top)
+    port_info_by_name = {p.name: p for p in top_mod.ports()}
+    # Before any detach_port: an output cell's mux and a READ instrument see the design's
+    # own drive.
+    port_bits_by_name = {name: p.bits for name, p in port_info_by_name.items()}
+
+    tap_core = _TAP_CORE if graph is None else _TAP_CORE_ACCESS
+    if graph is None:
+        _import_tap_core(
+            netlist, idcode_value=idcode_value, ijtag_access_opcode=None,
+            yosys_command=yosys_command,
+        )
+    else:
+        chparams: dict[str, int] = {}
+        if idcode_value != IDCODE_VALUE:
+            chparams["IDCODE_VALUE"] = idcode_value
+        if ijtag_access_opcode != OPCODE_IJTAG_ACCESS:
+            chparams["OPCODE_IJTAG_ACCESS"] = ijtag_access_opcode
+        _import_specialized(netlist, tap_core, chparams, yosys_command=yosys_command)
+    _import_template(netlist, _BC1_SHIFT_ONLY, yosys_command=yosys_command)
+    _import_template(netlist, _BC2_OUTPUT2, yosys_command=yosys_command)
+    _import_template(netlist, _MODE_MUX, yosys_command=yosys_command)
+    decode_params = (
+        {"OPCODE_IJTAG_ACCESS": ijtag_access_opcode}
+        if graph is not None and ijtag_access_opcode != OPCODE_IJTAG_ACCESS
+        else {}
+    )
+    _import_specialized(netlist, _DECODE, decode_params, yosys_command=yosys_command)
+    if graph is not None:
+        _import_template(netlist, _SIB_CELL, yosys_command=yosys_command)
+        _import_template(netlist, _INSTRUMENT_WRITE, yosys_command=yosys_command)
+        if any(i.capture_sync for i in _instruments(graph.chain)):
+            _import_template(netlist, _BC1_SHIFT_ONLY_SYNC, yosys_command=yosys_command)
+        if chip_reset is not None:
+            _import_template(netlist, _INSTRUMENT_WRITE_CLR, yosys_command=yosys_command)
+            _import_template(netlist, _TCK_RESET_SYNC, yosys_command=yosys_command)
+
+    tck_bits = top_mod.add_port(TCK, "input")
+    tms_bits = top_mod.add_port(TMS, "input")
+    tdi_bits = top_mod.add_port(TDI, "input")
+    trst_n_bits = top_mod.add_port(TRST_N, "input")
+    tdo_connections = add_tdo_pin(top_mod, tdo_drive)
+
+    def wire(name: str, width: int = 1) -> list[Bit]:
+        return top_mod.new_wire(width, name=f"warptap_{name}")
+
+    tap_state_bits = wire("tap_state", 4)
+    current_instruction_bits = wire("current_instruction", 4)
+    capture_dr_bits = wire("capture_dr")
+    shift_dr_bits = wire("shift_dr")
+    update_dr_bits = wire("update_dr")
+    extest_mode_bits = wire("extest_mode")
+    bsr_capture_bits = wire("bsr_capture_dr")
+    bsr_shift_bits = wire("bsr_shift_dr")
+    bsr_update_bits = wire("bsr_update_dr")
+    ijtag_select_bits = wire("ijtag_select")
+    external_tdo_bits = wire("external_dr_tdo")
+
+    prev_so: list[Bit] = tdi_bits
+    detached_pins: dict[str, list[Bit]] = {}
+    for cell in plan.cells:
+        name = f"warptap_bsr_{cell.cell_number}"
+        attributes = {
+            "warptap_bsr_cell_number": cell.cell_number,
+            "warptap_bsr_port_name": cell.port_name,
+        }
+        position = _bit_position(port_info_by_name[cell.port_name], cell.bit)
+        so_bits = top_mod.new_wire(1, name=f"{name}_so")
+        if cell.function is BsrFunction.INPUT:
+            top_mod.add_cell(
+                name,
+                _BC1_SHIFT_ONLY,
+                port_directions={
+                    "pi": "input", "si": "input", "so": "output",
+                    "capture_dr": "input", "shift_dr": "input",
+                    "tck": "input", "trst_n": "input",
+                },
+                connections={
+                    "pi": [port_bits_by_name[cell.port_name][position]],
+                    "si": prev_so, "so": so_bits,
+                    "capture_dr": bsr_capture_bits, "shift_dr": bsr_shift_bits,
+                    "tck": tck_bits, "trst_n": trst_n_bits,
+                },
+                attributes=attributes,
+            )
+        else:
+            if cell.port_name not in detached_pins:
+                top_mod.detach_port(cell.port_name)
+                detached_pins[cell.port_name] = top_mod.port_bits(cell.port_name)
+            pin_bits = [detached_pins[cell.port_name][position]]
+            po_bits = top_mod.new_wire(1, name=f"{name}_po")
+            top_mod.add_cell(
+                name,
+                _BC2_OUTPUT2,
+                port_directions={
+                    "pin": "input", "si": "input", "so": "output", "po": "output",
+                    "capture_dr": "input", "shift_dr": "input", "update_dr": "input",
+                    "tck": "input", "trst_n": "input",
+                },
+                connections={
+                    "pin": pin_bits, "si": prev_so, "so": so_bits, "po": po_bits,
+                    "capture_dr": bsr_capture_bits, "shift_dr": bsr_shift_bits,
+                    "update_dr": bsr_update_bits, "tck": tck_bits, "trst_n": trst_n_bits,
+                },
+                attributes=attributes,
+            )
+            mux = f"{name}_mode"
+            top_mod.add_cell(
+                mux,
+                _MODE_MUX,
+                port_directions={
+                    "func": "input", "test": "input", "mode": "input", "pin": "output",
+                },
+                connections={
+                    "func": [port_bits_by_name[cell.port_name][position]],
+                    "test": po_bits, "mode": extest_mode_bits, "pin": pin_bits,
+                },
+                attributes={"warptap_bsr_mode_mux_of": cell.cell_number},
+            )
+            top_mod.set_keep(cell_name=mux)
+        top_mod.set_keep(cell_name=name)
+        prev_so = so_bits
+
+    network_tail: list[Bit] = ["0"]
+    if graph is not None:
+        clr_n_bits: list[Bit] | None = None
+        if chip_reset is not None:
+            chip_rst_n_bits: list[Bit] = list(port_bits_by_name[chip_reset])
+            if not chip_reset_active_low:
+                inverted = top_mod.new_wire(1, name="warptap_chip_reset_n")
+                top_mod.add_cell(
+                    "warptap_chip_reset_invert",
+                    "$not",
+                    parameters={"A_SIGNED": 0, "A_WIDTH": 1, "Y_WIDTH": 1},
+                    port_directions={"A": "input", "Y": "output"},
+                    connections={"A": chip_rst_n_bits, "Y": inverted},
+                )
+                chip_rst_n_bits = inverted
+            clr_n_bits = top_mod.new_wire(1, name="warptap_chip_reset_clr_n")
+            top_mod.add_cell(
+                "warptap_chip_reset_sync",
+                _TCK_RESET_SYNC,
+                port_directions={
+                    "tck": "input", "trst_n": "input", "chip_rst_n": "input", "clr_n": "output",
+                },
+                connections={
+                    "tck": tck_bits, "trst_n": trst_n_bits,
+                    "chip_rst_n": chip_rst_n_bits, "clr_n": clr_n_bits,
+                },
+            )
+            top_mod.set_keep(cell_name="warptap_chip_reset_sync")
+        network_tail = _insert_chain(
+            netlist, top_mod, graph.chain,
+            entry_bits=tdi_bits, select_bits=ijtag_select_bits,
+            tck_bits=tck_bits, trst_n_bits=trst_n_bits,
+            capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits,
+            update_dr_bits=update_dr_bits,
+            port_bits_by_name=port_bits_by_name, detached_bits_by_port={},
+            yosys_command=yosys_command,
+            clr_n_bits=clr_n_bits,
+        )
+
+    top_mod.add_cell(
+        "warptap_bsr_decode",
+        _DECODE,
+        port_directions={
+            "current_instruction": "input", "capture_dr": "input", "shift_dr": "input",
+            "update_dr": "input", "bsr_tdo": "input", "ijtag_tdo": "input",
+            "extest_mode": "output", "bsr_capture_dr": "output", "bsr_shift_dr": "output",
+            "bsr_update_dr": "output", "ijtag_select": "output", "external_dr_tdo": "output",
+        },
+        connections={
+            "current_instruction": current_instruction_bits,
+            "capture_dr": capture_dr_bits, "shift_dr": shift_dr_bits,
+            "update_dr": update_dr_bits, "bsr_tdo": prev_so, "ijtag_tdo": network_tail,
+            "extest_mode": extest_mode_bits, "bsr_capture_dr": bsr_capture_bits,
+            "bsr_shift_dr": bsr_shift_bits, "bsr_update_dr": bsr_update_bits,
+            "ijtag_select": ijtag_select_bits, "external_dr_tdo": external_tdo_bits,
+        },
+    )
+    top_mod.set_keep(cell_name="warptap_bsr_decode")
+    top_mod.add_cell(
+        "warptap_tap_core",
+        tap_core,
+        port_directions={
+            "tck": "input", "tms": "input", "tdi": "input", "trst_n": "input",
+            **dict.fromkeys(tdo_connections, "output"),
+            "tap_state": "output", "current_instruction": "output",
+            "capture_dr": "output", "shift_dr": "output", "update_dr": "output",
+            "external_dr_tdo": "input",
+        },
+        connections={
+            "tck": tck_bits, "tms": tms_bits, "tdi": tdi_bits, "trst_n": trst_n_bits,
+            **tdo_connections, "tap_state": tap_state_bits,
+            "current_instruction": current_instruction_bits,
+            "capture_dr": capture_dr_bits, "shift_dr": shift_dr_bits,
+            "update_dr": update_dr_bits, "external_dr_tdo": external_tdo_bits,
         },
     )
     top_mod.set_keep(cell_name="warptap_tap_core")
