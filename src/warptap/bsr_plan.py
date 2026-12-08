@@ -35,13 +35,13 @@ class BsrFunction(enum.Enum):
     OUTPUT3 = "output3"
     CONTROL = "control"
     INTERNAL = "internal"  # reserved for BSDL-schema completeness; v1 never emits this
-    CLOCK = "clock"  # reserved for BSDL-schema completeness; v1 never emits this
+    CLOCK = "clock"  # a clock input's observe-only cell: observe_clocks=True
     BIDIR = "bidir"
 
 
 class BsrCell(NamedTuple):
     cell_number: int
-    cell_type: str  # "BC_1" | "BC_7" in v1; open string since BC_4/8/9/10 are deferred, not rejected
+    cell_type: str  # "BC_1" | "BC_2" | "BC_4" (a clock) | "BC_7"; open: BC_8/9/10 deferred
     port_name: str  # a real top-level port name, or f"{port}_oe" for a control cell
     function: BsrFunction
     safe_value: int  # 0 or 1
@@ -91,6 +91,7 @@ def build_bsr_plan(
     clock_ports: frozenset[str] = frozenset(),
     excluded_ports: frozenset[str] = frozenset(),
     output_style: str = "three_state",
+    observe_clocks: bool = False,
 ) -> BsrPlan:
     """Walk ``module``'s top-level ports (declaration order; see ``Module.ports()``)
     and build the BSR cell list: one cell per input bit, and a control cell then a driven
@@ -128,6 +129,11 @@ def build_bsr_plan(
     With ``output_style="two_state"`` an output bit gets a single ``BC_2`` cell
     (:attr:`BsrFunction.OUTPUT2`) and no control cell; an inout raises ValueError (exclude it,
     or use the three-state style). Anything not in :data:`OUTPUT_STYLES` raises ValueError.
+
+    With ``observe_clocks`` a port in ``clock_ports`` (an input; two_state only) gets an
+    observe-only ``BC_4`` cell per bit (:attr:`BsrFunction.CLOCK`) instead of being skipped:
+    it captures the pin and drives nothing. IEEE 1149.1 asks every system pin to be at least
+    observed. ``excluded_ports`` still leaves a port without a cell.
     """
     if output_style not in OUTPUT_STYLES:
         raise ValueError(
@@ -135,7 +141,10 @@ def build_bsr_plan(
             f"got {output_style!r}"
         )
     two_state = output_style == "two_state"
-    skip = clock_ports | excluded_ports
+    if observe_clocks and not two_state:
+        raise ValueError("observe_clocks needs output_style='two_state'")
+    observed = clock_ports - excluded_ports if observe_clocks else frozenset()
+    skip = (clock_ports | excluded_ports) - observed
     cells: list[BsrCell] = []
     skipped: list[str] = []
     ports: list[BsrPort] = []
@@ -161,7 +170,15 @@ def build_bsr_plan(
         bits = (
             [bsr_port.hdl_bit(p) for p in range(bsr_port.width)] if bsr_port.is_vector else [None]
         )
+        if port.name in observed and port.direction != "input":
+            raise ValueError(f"clock port {port.name!r} is not an input: it can't be observed")
         for bit in bits:
+            if port.name in observed:
+                cells.append(
+                    BsrCell(cell_number, "BC_4", port.name, BsrFunction.CLOCK, 0, None, bit)
+                )
+                cell_number += 1
+                continue
             if port.direction == "input":
                 cells.append(
                     BsrCell(cell_number, "BC_1", port.name, BsrFunction.INPUT, 0, None, bit)

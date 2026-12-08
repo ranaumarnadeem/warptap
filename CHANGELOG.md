@@ -30,6 +30,12 @@ integrity programs as 0.0.7 (`tests/test_existing_insertions_unchanged.py`).
   boundary=plan)`, `TapConfig(has_boundary=True)`): input pins to drive and output pins to check,
   per TCK period, and the `boundary_*` tests; `check_integrity(..., observed_pins)`. Version 1
   programs are unchanged.
+- **Observe-only cells on clock pins** (`build_bsr_plan(..., observe_clocks=True)`, two-state):
+  a `BC_4` cell per clock bit (`BsrFunction.CLOCK`), declared `clock` in the BSDL.
+- **Chip reset pins in the boundary program** (`build_integrity_program(..., reset_pins={name:
+  asserting_level})`): asserted during every TRST and released otherwise, and with them or clock
+  cells a last test, `boundary_clock_reset`, that samples the resets at both levels and the
+  clocks at 0 and 1 with the resets asserted while any clock moves.
 
 ## [0.0.7] - 2026-11-22
 

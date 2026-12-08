@@ -48,6 +48,13 @@ TRST clearing the update stages. The JSON file is then version 2: the version 1 
 `pins`, one entry per pin with `port`, `bit` (the HDL bit number, or null), `direction`,
 `value` (one `0`/`1` per TCK period) and, for outputs, `care`.
 
+Name the pins that reset the chip with `reset_pins={"rst_n": 0}` (the level that asserts each).
+They are asserted during every TRST and released otherwise, and are left out of the other pins'
+patterns. With them, or with clock cells (`observe_clocks`), a last test,
+`boundary_clock_reset`, samples the resets at both levels and the clocks at 0 and 1; the resets
+stay asserted while any clock moves, so the design is never clocked out of reset. It comes last
+because the chip reset clears what an IJTAG network's WRITE instruments hold.
+
 ::: warptap.tap_integrity
     options:
       members: [build_integrity_program, check_integrity, select_instruction, TapConfig, IntegrityProgram, IntegrityTest, TckCycle, PinColumn, IntegrityResult, IntegrityFailure, TapIntegrityError, TRST_LEAD_IN, TMS_RESET_LEAD_IN]

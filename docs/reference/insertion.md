@@ -65,6 +65,12 @@ network alone, and EXTEST, SAMPLE and PRELOAD keep the boundary register. Descri
 `build_integrity_program(..., tap=TapConfig(has_boundary=True), boundary=plan)`. A port a WRITE
 instrument drives can't have a boundary cell. Every other insertion builds what it built before.
 
+IEEE 1149.1 asks every system pin to be at least observed. `observe_clocks=True` gives each
+port in `clock_ports` an observe-only `BC_4` cell (`bc1_shift_only`: capture and shift, nothing
+driven) instead of leaving it out, and a reset pin that isn't excluded gets an input cell like
+any other input (the TAP takes it as `chip_reset` either way). Tell the integrity program which
+pins reset the chip with `reset_pins`.
+
 ::: warptap.sib_plan
     options:
       members: [HierarchySpec, InstrumentSpec, build_sib_plan]

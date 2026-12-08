@@ -535,7 +535,11 @@ def _check_two_state(
         raise BsrInsertError(f"{top!r} already has port(s) {taken}: it has a TAP")
     if not plan.cells:
         raise BsrInsertError(f"the plan has no cells: {top!r} has no pin to scan")
-    direction_of = {BsrFunction.INPUT: "input", BsrFunction.OUTPUT2: "output"}
+    direction_of = {
+        BsrFunction.INPUT: "input",
+        BsrFunction.CLOCK: "input",
+        BsrFunction.OUTPUT2: "output",
+    }
     for cell in plan.cells:
         if cell.function not in direction_of:
             raise BsrInsertError(
@@ -657,7 +661,8 @@ def _insert_two_state(
         }
         position = _bit_position(port_info_by_name[cell.port_name], cell.bit)
         so_bits = top_mod.new_wire(1, name=f"{name}_so")
-        if cell.function is BsrFunction.INPUT:
+        # A clock's cell is an input's: capture and shift, nothing driven (BC_4).
+        if cell.function in (BsrFunction.INPUT, BsrFunction.CLOCK):
             top_mod.add_cell(
                 name,
                 _BC1_SHIFT_ONLY,
