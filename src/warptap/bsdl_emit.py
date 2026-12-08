@@ -294,7 +294,7 @@ def _boundary_entries(cells: List[BsrCell]) -> List[str]:
     for cell in by_bsdl_number:
         number = last - cell.cell_number
         head = f"{number} ({cell.cell_type}, {_cell_port(cell)}, {cell.function.value}"
-        if cell.function in (BsrFunction.INPUT, BsrFunction.OUTPUT2):
+        if cell.function in (BsrFunction.INPUT, BsrFunction.CLOCK, BsrFunction.OUTPUT2):
             entries.append(f"{head}, X)")  # no value is safer for the board than another
         elif cell.function is BsrFunction.CONTROL:
             entries.append(f"{head}, {cell.safe_value})")

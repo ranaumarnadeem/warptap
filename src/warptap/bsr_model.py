@@ -176,7 +176,7 @@ class TwoStateBoundaryRegister:
 
     def capture(self, *, extest: bool) -> None:
         for i, cell in enumerate(self.cells):
-            if cell.function is BsrFunction.INPUT:
+            if cell.function in (BsrFunction.INPUT, BsrFunction.CLOCK):
                 self._shift[i] = self._pins.get((cell.port_name, cell.bit), 0)
             else:
                 self._shift[i] = self.pin_value(i, extest=extest)
