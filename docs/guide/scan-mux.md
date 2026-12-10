@@ -41,6 +41,9 @@ Each `ScanArm`'s own `values` is the select value(s) that route to it (`arm1` at
 hierarchy shape a plain `SibNode` has, so a mux arm can gate a further nested sub-network
 instead of a single instrument, just like `HierarchySpec` does.
 
+A select value no arm claims bypasses the mux. The select register resets to 0, so an arm on value
+0 is selected after a reset, and whenever another target is reached without this mux.
+
 ## Driving it
 
 Targeting `arm1` then `arm2` retargets the mux directly from one arm to the other: no

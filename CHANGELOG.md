@@ -45,6 +45,11 @@ implementation stage.
   coincidence: the SIB closed on the first `iApply`, the mux never switched, and the one bit
   the read compared happened to match. That test now checks the state the read left, and
   `tests/test_scan_mux_downstream_cross_sim.py` covers a SIB after a selected mux on RTL.
+- **PDL, over-shift probes and integrity programs work with a ScanMux arm on select value 0.** A
+  mux resets to 0, so the hardware has that arm selected from the start, but the scan layout
+  counted a mux nobody had opened as bypassed: scans were too short and shifted the wrong bits.
+  `layout_bit_length`, `compose_bits` and `stage_open_sequence` now take a mux that isn't named to
+  be at 0. Such an arm also needs no opening round. Nothing changes for other networks.
 - **`to_pdl` and the faultflow retargeting functions find instruments at any depth.** They
   searched only top-level SIBs: a nested instrument wasn't found, and a top-level ScanMux raised
   `AttributeError`.
