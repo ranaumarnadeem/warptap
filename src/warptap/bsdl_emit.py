@@ -55,7 +55,8 @@ instead; pass ``to_bsdl`` the same ``None``. ``rtl/tap_core.v`` presents the SIB
 there :mod:`warptap.sib_insert` decodes EXTEST into every top-level SIB's ``select``, so only
 EXTEST moves the IJTAG network: under SAMPLE/PRELOAD its tail reaches ``tdo`` but it holds still
 (see :data:`warptap.tap_model.NETWORK_ACCESS_INSTRUCTION`). The emitted ``DESIGN_WARNING`` says
-so.
+so. The exception, which it doesn't mention, is a network that ends in always-on registers: those
+shift under SAMPLE/PRELOAD too, without committing.
 
 **The IDCODE** is whatever the design's ``tap_core`` was built with: pass ``to_bsdl`` the same
 ``idcode_value`` given to ``insert_test_access``/``insert_sib_network``. The default,
