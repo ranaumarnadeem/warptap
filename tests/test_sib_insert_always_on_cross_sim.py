@@ -399,6 +399,20 @@ _SHAPES = {
         _read("aon_r", 2, 0b01),
         SibNode("sib_after", _read("after", 2, 0b10)),
     ),
+    # Arms that claim value 0, selected after a reset: a leaf, and a nested chain inside a SIB.
+    "mux_arms_on_value_0": (
+        ScanMuxNode("mux_a", 1, arms=(
+            ScanArm((0,), instrument=_write("z0", 0, 1, 2)),
+            ScanArm((1,), instrument=_read("z1", 2, 0b01)),
+        )),
+        SibNode("sib_s", None, nested=(
+            ScanMuxNode("mux_b", 2, arms=(
+                ScanArm((2,), instrument=_write("b2", 3, 4)),
+                ScanArm((0,), nested=(_write("b0", 5, 6), SibNode("sib_q", _read("q", 2, 0b10)))),
+            )),
+            SibNode("sib_x", _read("x", 1, 1)),
+        )),
+    ),
 }
 
 _VALUES = {1: (1, 1), 2: (0b01, 0b10), 3: (0b011, 0b110)}  # per width: first and second write
@@ -430,7 +444,8 @@ def test_a_pdl_program_matches_the_model_on_every_cycle(
 ):
     """Always-on registers at the head, in the middle and at the tail of the top-level chain,
     in a chain of nothing else, in series behind one SIB, beside SIBs in a SIB's segment, in
-    the nested chains of a mux's arms and after a selected mux, READ and WRITE. On every cycle
+    the nested chains of a mux's arms and after a selected mux, READ and WRITE; and mux arms
+    selected after a reset. On every cycle
     the RTL matches the model, every read passes on the RTL, and no WRITE register's signal
     changes except when it is written."""
     design = _insert(fixtures_dir, yosys_command, _SHAPES[shape])

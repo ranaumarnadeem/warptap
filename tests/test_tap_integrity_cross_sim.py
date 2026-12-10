@@ -93,6 +93,14 @@ def _mux_stub_graph() -> tuple[PhysicalGraph, ModuleInstance]:
     return PhysicalGraph(chain=(mux,)), root
 
 
+def _mux_value_0_graph() -> tuple[PhysicalGraph, ModuleInstance]:
+    """_mux_graph with the WRITE arm on value 0: on the path with the network all closed."""
+    graph, root = _mux_graph()
+    mux = graph.chain[0]
+    arms = (mux.arms[0]._replace(values=(0,)), mux.arms[1])
+    return PhysicalGraph(chain=(mux._replace(arms=arms),)), root
+
+
 def _inserted(
     fixtures_dir, yosys_command, design: str, graph: PhysicalGraph, **options
 ) -> str:
@@ -134,7 +142,7 @@ def _observed_tdo(
 
 
 @pytest.mark.parametrize("ijtag_access_opcode", [None, OPCODE_IJTAG_ACCESS], ids=["extest", "ijtag"])
-@pytest.mark.parametrize("network", ["flat", "nested", "mux", "mux_stub"])
+@pytest.mark.parametrize("network", ["flat", "nested", "mux", "mux_stub", "mux_value_0"])
 def test_the_program_passes_on_its_own_network(
     network, ijtag_access_opcode, fixtures_dir, yosys_command, iverilog_command, vvp_command
 ):
@@ -146,6 +154,8 @@ def test_the_program_passes_on_its_own_network(
         )
     elif network == "mux":
         graph, root = _mux_graph()
+    elif network == "mux_value_0":
+        graph, root = _mux_value_0_graph()
     else:
         graph, root = _mux_stub_graph()
     tap = TapConfig(ijtag_access_opcode=ijtag_access_opcode)
