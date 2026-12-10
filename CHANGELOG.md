@@ -39,6 +39,17 @@ implementation stage.
   the read compared happened to match. That test now checks the state the read left, and
   `tests/test_scan_mux_downstream_cross_sim.py` covers a SIB after a selected mux on RTL.
 
+### Added
+
+- **`to_bsdl(..., network=graph)` gives IJTAG_ACCESS a register in `REGISTER_ACCESS`,**
+  `IJTAG_NETWORK[<n>]`, where `n` is the network's length after a reset, with every SIB closed.
+  Without a register UrJTAG 2021.03 drops the instruction; with it, `bsdl dump` lists
+  `IJTAG_ACCESS 1100 IJTAG_NETWORK`. The `DESIGN_WARNING` says that the register grows as SIBs
+  open. Output without `network` is unchanged, as are the files for `ijtag_access_opcode=None`
+  and for a boundary-scan design, which refuse `network`. For autoMBIST: moving to this version
+  changes nothing by itself. Once `describe_test_access_tap` passes `network=graph` for the
+  IJTAG_ACCESS TAP, its BSDL has the register and UrJTAG lists the instruction.
+
 ## [0.0.7] - 2026-11-22
 
 ### Behavior changes

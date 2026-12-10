@@ -20,7 +20,7 @@ from warptap import insert_test_access, to_bsdl, to_icl
 IDCODE = 0x5CA1AB1F  # your own: 32 bits, bit 0 set (IEEE 1149.1)
 
 verilog, graph, root = insert_test_access(sources, "mem_subsystem_mbist", specs, idcode_value=IDCODE)
-bsdl_text = to_bsdl("mem_subsystem_mbist", tck_max_freq_hz=10e6, idcode_value=IDCODE)
+bsdl_text = to_bsdl("mem_subsystem_mbist", tck_max_freq_hz=10e6, idcode_value=IDCODE, network=graph)
 icl_text = to_icl(graph, root, bsdl_entity_name="mem_subsystem_mbist")
 ```
 
@@ -40,6 +40,13 @@ Give it the same `ijtag_access_opcode` too
 IJTAG_ACCESS at `1100`, and `REGISTER_ACCESS` gives EXTEST, SAMPLE and PRELOAD the BYPASS
 register, which is what they select there. For a TAP inserted with `ijtag_access_opcode=None`,
 pass `to_bsdl` the same `None`: the file then names EXTEST as the network's instruction.
+
+Pass the graph as `network` and `REGISTER_ACCESS` gives IJTAG_ACCESS a register,
+`IJTAG_NETWORK[<n>]`, where `n` is the network's length after a reset, with every SIB closed. Some
+tools, UrJTAG among them, drop an instruction that has no register. The register gets longer when
+a SIB opens, which BSDL can't describe, so use the ICL for anything past that first level; the
+`DESIGN_WARNING` says so. `network` is refused where there is no IJTAG_ACCESS: with
+`ijtag_access_opcode=None`, and for a boundary-scan design.
 
 ## A boundary-scan design
 
