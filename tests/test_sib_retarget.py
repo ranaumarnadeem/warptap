@@ -203,14 +203,33 @@ def test_stage_open_sequence_targets_a_mux_arm_directly():
 def test_stage_open_sequence_nested_mux_target_needs_one_round_per_depth():
     inner = SibNode("sib_inner", _instrument("deep"))
     mux = ScanMuxNode(
+        "mux_a", select_width=2,
+        arms=(ScanArm(values=(2,), nested=(inner,)), _leaf_arm(1, "b")),
+    )
+    graph = PhysicalGraph(chain=(mux,))
+    assert stage_open_sequence(graph, {"sib_inner": 1}) == [
+        {"mux_a": 2},
+        {"mux_a": 2, "sib_inner": 1},
+    ]
+
+
+def test_stage_open_sequence_an_arm_on_value_0_needs_no_round_of_its_own():
+    """A mux resets to 0, and any round that doesn't name it leaves it there."""
+    inner = SibNode("sib_inner", _instrument("deep"))
+    mux = ScanMuxNode(
         "mux_a", select_width=1,
         arms=(ScanArm(values=(0,), nested=(inner,)), _leaf_arm(1, "b")),
     )
     graph = PhysicalGraph(chain=(mux,))
-    assert stage_open_sequence(graph, {"sib_inner": 1}) == [
-        {"mux_a": 0},
-        {"mux_a": 0, "sib_inner": 1},
+    assert stage_open_sequence(graph, {"mux_a": 0}) == []
+    assert stage_open_sequence(graph, {"sib_inner": 1}) == [{"mux_a": 0, "sib_inner": 1}]
+    # From the other arm it does take a round, and so does what is inside it.
+    assert stage_open_sequence(graph, {"sib_inner": 1}, currently_open={"mux_a": 1}) == [
+        {"mux_a": 0}, {"mux_a": 0, "sib_inner": 1},
     ]
+    # Below a closed SIB, the round that opens the SIB finds the mux at 0.
+    behind = PhysicalGraph(chain=(SibNode("sib_out", None, nested=(mux,)),))
+    assert stage_open_sequence(behind, {"mux_a": 0}) == [{"sib_out": 1}]
 
 
 # --- currently_open: reusing an already-open ancestor prefix (retargeting shift-length

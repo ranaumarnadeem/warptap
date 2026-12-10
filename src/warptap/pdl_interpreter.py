@@ -77,8 +77,8 @@ def _target_layout(
                     return offset, node.width
                 offset += node.width
             elif isinstance(node, ScanMuxNode):
-                value = opened.get(node.mux_name)
-                arm = next((a for a in node.arms if value in a.values), None) if value is not None else None
+                value = opened.get(node.mux_name, 0)  # 0 after a reset, or when not named
+                arm = next((a for a in node.arms if value in a.values), None)
                 if arm is not None:
                     if arm.nested:
                         found = _walk(arm.nested, offset)

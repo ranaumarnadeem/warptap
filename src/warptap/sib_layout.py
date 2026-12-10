@@ -87,7 +87,9 @@ def layout_bit_length(graph: PhysicalGraph, open_sibs: Union[frozenset, dict]) -
     (``tests/test_scan_mux_cell_cross_sim.py``), not an assumption -- switching a mux to a
     different arm in one round still has to carry the currently-matched arm's own content
     width as extra (dummy) cycles, exactly mirroring how closing an open SIB still carries
-    that SIB's own soon-to-be-abandoned content width rather than 0.
+    that SIB's own soon-to-be-abandoned content width rather than 0. A mux that ``open_sibs``
+    doesn't name is at value 0, what its register holds after a reset and after any round that
+    doesn't name it: an arm claiming 0 is then matched, and with no such arm the mux bypasses.
 
     An always-on instrument contributes its ``width`` bits wherever its chain is live: always
     at the top level, in a SIB's nested chain while that SIB is open, in an arm's nested chain
@@ -101,18 +103,17 @@ def layout_bit_length(graph: PhysicalGraph, open_sibs: Union[frozenset, dict]) -
                 total += node.width
             elif isinstance(node, ScanMuxNode):
                 total += node.select_width
-                value = open_map.get(node.mux_name)
-                if value is not None:
-                    arm = _matching_arm(node, value)
-                    if arm is not None:
-                        if arm.nested:
-                            total += _walk(arm.nested)
-                        else:
-                            _require_leaf_or_nested(
-                                f"ScanMux {node.mux_name!r}'s matched arm (value {value})",
-                                arm.instrument, arm.nested,
-                            )
-                            total += arm.instrument.width
+                value = open_map.get(node.mux_name, 0)
+                arm = _matching_arm(node, value)
+                if arm is not None:
+                    if arm.nested:
+                        total += _walk(arm.nested)
+                    else:
+                        _require_leaf_or_nested(
+                            f"ScanMux {node.mux_name!r}'s matched arm (value {value})",
+                            arm.instrument, arm.nested,
+                        )
+                        total += arm.instrument.width
             elif node.sib_name in open_map:
                 if node.nested:
                     total += _walk(node.nested) + 1
@@ -162,13 +163,13 @@ def compose_bits(
     - Either way, the select bit itself is ``1`` if ``sib_name in open_after`` else ``0``.
 
     Per :class:`~warptap.icl_model.ScanMuxNode` slot:
-    - Content bits, if ``open_now``'s value matches a declared arm (the *currently matched*
+    - Content bits, if ``open_now``'s value (0 if absent) matches a declared arm (the *currently matched*
       arm -- see ``layout_bit_length``'s own docstring for why, confirmed by the RTL spike):
       that arm's own recursive content, or its instrument's content bits, same rules as a SIB
       hierarchy/leaf slot above. No content at all if unmatched (bypassing), exactly like a
       closed SIB.
     - Then ``select_width`` select-field bits encoding ``open_after``'s value for this mux (0
-      if absent, i.e. bypass) -- **MSB first** in this position-ordered list, the reverse of
+      if absent) -- **MSB first** in this position-ordered list, the reverse of
       the LSB-first instrument-content convention above. Confirmed via
       ``tap_ir.py``'s own documented "position order is the exact reverse of chronological
       feed order" rule: the select field is one shared internal shift register (mirrors
@@ -245,8 +246,8 @@ def compose_bits(
                 owner = f"always-on instrument {node.name!r}"
                 bits.extend(_content_bits(node, owner, False, commits))
             elif isinstance(node, ScanMuxNode):
-                value = open_now_map.get(node.mux_name)
-                arm = _matching_arm(node, value) if value is not None else None
+                value = open_now_map.get(node.mux_name, 0)
+                arm = _matching_arm(node, value)
                 target = open_after_map.get(node.mux_name, 0)
                 if arm is not None:
                     # What the select field holds at Update-DR: the bits shifted in below.

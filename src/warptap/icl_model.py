@@ -130,7 +130,8 @@ class ScanMuxNode(NamedTuple):
     physically live at a time, chosen by comparing the mux's own ``select_width``-bit self-
     select register against each arm's claimed value(s); a value matching no declared arm is
     implicit bypass, directly generalizing a closed :class:`SibNode`'s own never-modeled
-    "closed" state.
+    "closed" state. The register resets to 0, so an arm claiming value 0 is selected after a
+    reset, and whenever nothing else is.
 
     ``select_width`` is always caller-specified, independent of ``len(arms)`` -- a real select
     register is often an existing architectural register reused as a selector, not necessarily

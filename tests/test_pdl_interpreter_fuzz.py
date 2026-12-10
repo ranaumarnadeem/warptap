@@ -18,9 +18,8 @@ capture value, a WRITE register's committed value at the read's Capture-DR (the 
 the same apply also writes it); a few expect one bit wrong on purpose and must fail.
 check_reads on the whole program gives exactly that.
 
-Every mux arm claims a value >= 1. An arm claiming 0 is on the path from reset, while the
-layout counts a mux the interpreter hasn't opened as bypassed: a separate issue, out of scope
-here.
+An arm can claim value 0, the one a mux holds after a reset and after any scan that doesn't
+name it: its content is then on the path with nothing opened.
 """
 
 from __future__ import annotations
@@ -123,7 +122,7 @@ class _Networks:
             return SibNode(self._name("sib"), None, nested=self.chain(depth + 1))
         select_width = rng.choice((2, 3))
         arms = []
-        for value in rng.sample(range(1, 1 << select_width), rng.choice((2, 3))):
+        for value in rng.sample(range(1 << select_width), rng.choice((2, 3))):
             if deeper and rng.random() < 0.5:
                 arms.append(ScanArm(values=(value,), nested=self.chain(depth + 1)))
             else:
@@ -304,9 +303,14 @@ def _run_program(rng: random.Random, graph: PhysicalGraph, counts: Counter, cont
             log.append("iApply")
             counts["applies"] += 1
             counts[kinds[scope]] += 1
+            counts["through_value_0"] += any(v == 0 for _, v in path)
 
+            # A mux wanted at 0 at the end of the path is there once the levels above are open.
+            levels = len(path)
+            while levels > leading_open and path[levels - 1][1] == before[path[levels - 1][0]] == 0:
+                levels -= 1
             scans = [op for op in ops if isinstance(op, ShiftDR)]
-            assert len(scans) == len(path) - leading_open + 1, where()
+            assert len(scans) == levels - leading_open + 1, where()
             # Scan by scan: each shifts the model's live length, and each Update-DR leaves every
             # WRITE register as it was, the target's included, but the last one, the payload
             # scan's, which commits the target's new value.
@@ -320,7 +324,8 @@ def _run_program(rng: random.Random, graph: PhysicalGraph, counts: Counter, cont
                     want = committed if done == len(scans) else old
                     assert _committed(graph.chain, reg._slots) == want, f"scan {done}: {where()}"
             after = _select_state(graph.chain, reg._slots)
-            assert pdl._currently_open == {slot: v for slot, v in after.items() if v}, where()
+            named = {slot: v for slot, v in pdl._currently_open.items() if v}
+            assert named == {slot: v for slot, v in after.items() if v}, where()
             live = reg._live_layout()
             assert layout_bit_length(graph, pdl._currently_open) == len(live), where()
             # A WRITE register on the path now was on it for the payload scan, whose Update-DR
@@ -346,5 +351,6 @@ def test_random_programs_on_random_networks_match_the_model(seed):
     # WRITE register with a value to keep.
     for kind in ("always_on_top", "always_on_segment", "always_on_arm", "leaf_sib", "leaf_arm"):
         assert counts[kind] >= 20, counts
+    assert counts["through_value_0"] >= 20, counts
     assert counts["reads"] >= 150, counts
     assert counts["held_kept_a_value"] >= 50, counts
