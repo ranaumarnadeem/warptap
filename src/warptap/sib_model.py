@@ -362,6 +362,12 @@ class SibNetworkRegister:
             incoming = val
         return tdo
 
+    def live_bit_length(self) -> int:
+        """How many bits are on the scan path now: on a new or reset register, the network's
+        length after a reset, every SIB closed and every mux at value 0 (an arm that claims
+        value 0 is then selected, and its content counts)."""
+        return len(self._live_layout())
+
     def tail(self) -> int:
         """The bit at the network's TDO end -- what the next ``shift`` presents at TDO --
         without shifting. In a TAP inserted with ``ijtag_access_opcode=None``, ``tap_core``
