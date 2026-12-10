@@ -16,8 +16,12 @@ by their names:
 - **a ScanMux slot**: any other ScanMux whose output goes straight into its own select register.
   The register may sit in an instance of its own (a segment control register read through a
   `DataOutPort`); each arm is selected by one value, and arms that hold nothing are bypass;
-- in a SIB's segment or a ScanMux arm: **one scan register** (an instrument), or a chain of
-  further SIBs and ScanMux slots, to any depth.
+- **an instrument**: any other scan register. Alone in a SIB's segment or a ScanMux arm, it is
+  what that SIB or arm gates. Anywhere else (in the top module's chain, or in a segment or arm
+  beside other elements) it is an [always-on
+  register](nested-sib-networks.md#always-on-registers) of its chain.
+
+A SIB's segment or a ScanMux arm can hold a chain of these elements, to any depth.
 
 Names are instance paths joined with `__` (`core.g1` becomes `core__g1`); a top-level instance
 named with one of warptap's prefixes (`warptap_sib_` and the others) loses it, so warptap's own
@@ -31,8 +35,6 @@ Anything else raises `IclImportError`, the message starting with the reason (all
 
 | Reason | What it means |
 |---|---|
-| `a scan register outside any SIB or ScanMux` | an always-on register: the model has no slot for one |
-| `more than one scan register in one SIB segment or ScanMux arm` | registers in series behind one gate |
 | `a SIB whose register comes before its ScanMux (SIB_mux_post)` | the other SIB form |
 | `a SIB that opens on 0` | the segment on the `0` arm |
 | `a ScanMux selected by a register that is not its own select register` | a select shared with another slot, or part of a register |
@@ -58,16 +60,23 @@ and `capture_value=0`.
 `tests/test_icl_import_itc16.py` runs `import_icl` on every network of the
 [ITC'16 IJTAG benchmark set](https://gitlab.com/Honza255/benchmarks) (the parser author's
 `Fixes` branch, commit `f4578a8`), each with the file list the set's own build script uses.
-2 of its 25 networks import, both SIB trees, and round-trip through `to_icl`; their counts match
-a separate structural walk of the ICL and the parser's own inventory of every scan register and
-ScanMux. The other 23 are rejected:
+11 of its 25 networks import and round-trip through `to_icl`; their counts match a separate
+structural walk of the ICL and the parser's own inventory of every scan register and ScanMux. The
+other 14 are rejected:
 
 | Network | Result |
 |---|---|
 | `Classic/q12710` | imports: 27 SIBs, 23 instruments, 26189 register bits |
 | `Classic/t512505` | imports: 159 SIBs, 128 instruments, 77005 register bits |
-| `Advanced/N17D3`, `N32D6`, `N73D14`, `N132D4`, `NE600P150`, `NE1200P430` | a scan register outside any SIB or ScanMux |
-| `Basic/TreeBalanced`, `Basic/TreeUnbalanced`, `Classic/p22810` | registers in series behind one SIB |
+| `Advanced/N17D3` | imports: 7 SIBs, 8 ScanMuxes, 27 instruments (10 always on), 479 register bits |
+| `Advanced/N32D6` | imports: 13 SIBs, 10 ScanMuxes, 44 instruments (20 always on), 96158 register bits |
+| `Advanced/N73D14` | imports: 29 SIBs, 17 ScanMuxes, 90 instruments (50 always on), 218869 register bits |
+| `Advanced/N132D4` | imports: 39 SIBs, 40 ScanMuxes, 172 instruments (83 always on), 2991 register bits |
+| `Advanced/NE600P150` | imports: 207 SIBs, 194 ScanMuxes, 793 instruments (388 always on), 28250 register bits |
+| `Advanced/NE1200P430` | imports: 381 SIBs, 430 ScanMuxes, 1629 instruments (742 always on), 108148 register bits |
+| `Basic/TreeBalanced` | imports: 49 SIBs, 44 instruments (16 always on), 5551 register bits |
+| `Basic/TreeUnbalanced` | imports: 28 SIBs, 35 instruments (26 always on), 41887 register bits |
+| `Classic/p22810` | imports: 270 SIBs, 254 instruments (12 always on), 30098 register bits |
 | `Advanced/FlexScan`, `Advanced/TrapOrFlap`, `Basic/BasicSCB`, `Basic/TreeFlat` | a ScanMux selected by a register that isn't right after it (a segment control register elsewhere on the path or on another chain, or part of a wider register) |
 | `Basic/Mingle` | a SIB_mux_post SIB |
 | `Standard/CAD`, `Standard/SoC_Debug_Access_Port` | not elaborated by the parser: an addressed instance |
@@ -76,9 +85,6 @@ ScanMux. The other 23 are rejected:
 | `Classic/a586710`, `Classic/p34392`, `Classic/p93791` | invalid ICL: a ScanMux used as data in a `LogicSignal` |
 | `Standard/Kernel` | invalid ICL: `Parameter bidirs` defined twice in one module |
 | `Standard/Multi_Test_Access_Port` | invalid ICL: one `ScanInterface` with both client-TAP and host ports |
-
-The first two groups, 9 networks, are always-on registers; an import with them skipped, done
-only as an experiment, gets through each of the 9 with nothing else in the way.
 
 ## What `import_pdl` reads
 

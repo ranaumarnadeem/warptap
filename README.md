@@ -59,9 +59,9 @@ included, are retargeted through it.
 
 **Is there an open-source alternative to Tessent IJTAG?**
 warptap covers IJTAG network insertion, ICL and PDL generation, and PDL execution for open flows,
-for the networks it inserts itself. It is not a general IEEE 1687 tool: ICL import reads SIB and
-ScanMux networks whatever their names and module structure, but nothing warptap's model can't
-hold, such as a register outside any SIB or ScanMux or a select decoded elsewhere (2 of the 25
+for the networks it inserts itself. It is not a general IEEE 1687 tool: ICL import reads networks
+of SIBs, ScanMuxes and always-on registers whatever their names and module structure, but nothing
+warptap's model can't hold, such as a ScanMux whose select is decoded elsewhere (11 of the 25
 ITC'16 benchmark networks import), and it does not retarget PDL across arbitrary third-party ICL
 hierarchies.
 

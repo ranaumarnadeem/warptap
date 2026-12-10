@@ -25,7 +25,9 @@ program_json = program.to_json()  # a warptap-tck-program file, for a tool witho
 `build_integrity_program(..., tap=TapConfig(...))` names the TAP the program is for. The default
 `TapConfig()` is the one `insert_test_access` inserts by default: IJTAG_ACCESS at `1100` selects
 the network, and the program also checks that EXTEST and SAMPLE/PRELOAD act as BYPASS. For a TAP
-inserted with `ijtag_access_opcode=None`, use `TapConfig(ijtag_access_opcode=None)`.
+inserted with `ijtag_access_opcode=None`, use `TapConfig(ijtag_access_opcode=None)`; there,
+SAMPLE/PRELOAD shifts the [always-on registers](../guide/nested-sib-networks.md#always-on-registers)
+at the network's TDO end, if it has any, and the rest of the network holds still.
 
 ::: warptap.tap_integrity
     options:
