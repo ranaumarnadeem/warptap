@@ -53,7 +53,7 @@ def test_the_default_style_is_the_three_state_one(fixtures_dir, yosys_command):
     assert any(c.function is BsrFunction.CONTROL for c in default.cells)
 
 
-def test_an_unknown_style_and_an_inout_are_refused(fixtures_dir, yosys_command):
+def test_an_unknown_style_is_refused_and_an_inout_is_served(fixtures_dir, yosys_command):
     netlist = load(fixtures_dir, yosys_command)
     with pytest.raises(ValueError, match="output_style"):
         build_bsr_plan(netlist.module(TOP), output_style="open_drain")
@@ -63,10 +63,14 @@ def test_an_unknown_style_and_an_inout_are_refused(fixtures_dir, yosys_command):
     bidir = Netlist.from_json(
         ingest([fixtures_dir / "trivial_bidir.v"], "trivial_bidir", yosys_command=yosys_command)
     )
-    with pytest.raises(ValueError, match="inout.*io"):
-        build_bsr_plan(
-            bidir.module("trivial_bidir"), clock_ports=CLOCKS, output_style="two_state"
-        )
+    plan = build_bsr_plan(
+        bidir.module("trivial_bidir"), clock_ports=CLOCKS, output_style="two_state"
+    )
+    # An inout gets its control cell and its bidir cell in either style; the output a
+    # two-state plan serves with one cell.
+    two = [(c.port_name, c.function) for c in plan.cells if c.port_name in ("io", "io_oe")]
+    assert two == [("io_oe", BsrFunction.CONTROL), ("io", BsrFunction.BIDIR)]
+    assert [c.function for c in plan.cells if c.port_name == "sensed"] == [BsrFunction.OUTPUT2]
 
 
 def test_every_output_bit_has_its_cell_and_its_own_mode_mux(fixtures_dir, yosys_command):

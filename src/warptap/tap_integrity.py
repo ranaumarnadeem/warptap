@@ -242,13 +242,18 @@ class TapConfig:
 class PinColumn(NamedTuple):
     """One design pin of a version 2 program: ``value`` is one ``0``/``1`` per TCK cycle,
     driven for the period (an input), or what the pin reads before its rising edge where
-    ``care`` is 1 (an output; ``value`` is 0 where it is 0)."""
+    ``care`` is 1 (an output; ``value`` is 0 where it is 0). An inout is both, at different
+    times: driven where ``drive`` is 1, read where ``care`` is 1."""
 
     port: str
     bit: Optional[int]  # the HDL bit number of a vector port, None for a 1-bit port
-    direction: str  # "input" | "output"
+    direction: str  # "input" | "output" | "inout"
     value: str
-    care: str = ""  # outputs only
+    care: str = ""  # outputs and inouts only
+    # An inout's ``drive``: 1 where the tester drives ``value`` onto the pad (the register
+    # has released it), 0 where it doesn't. ``care`` is 1 where the pad is checked against
+    # ``value`` (the register drives it); the two are never both 1.
+    drive: str = ""
 
     @property
     def name(self) -> str:
@@ -343,7 +348,8 @@ class IntegrityProgram:
                     "bit": pin.bit,
                     "direction": pin.direction,
                     "value": pin.value,
-                    **({"care": pin.care} if pin.direction == "output" else {}),
+                    **({"care": pin.care} if pin.direction in ("output", "inout") else {}),
+                    **({"drive": pin.drive} if pin.direction == "inout" else {}),
                 }
                 for pin in self.pins
             ]
@@ -393,12 +399,19 @@ class IntegrityProgram:
                     direction=str(entry["direction"]),
                     value=str(entry["value"]),
                     care=str(entry.get("care", "")),
+                    drive=str(entry.get("drive", "")),
                 )
-                strings = [pin.value] + ([pin.care] if pin.direction == "output" else [])
-                if pin.direction not in ("input", "output") or any(
+                strings = [pin.value]
+                strings += [pin.care] if pin.direction in ("output", "inout") else []
+                strings += [pin.drive] if pin.direction == "inout" else []
+                if pin.direction not in ("input", "output", "inout") or any(
                     len(s) != count or set(s) - {"0", "1"} for s in strings
                 ):
                     raise TapIntegrityError(f"malformed pin column {pin.name!r}")
+                if pin.direction == "inout" and any(
+                    c == "1" and d == "1" for c, d in zip(pin.care, pin.drive)
+                ):
+                    raise TapIntegrityError(f"pin {pin.name!r} is driven where it is checked")
                 pins.append(pin)
         return cls(
             tap=TapConfig(
@@ -521,7 +534,7 @@ def check_integrity(
         raise TapIntegrityError(
             f"observed {len(observed_tdo)} TDO values for a {len(program.cycles)}-cycle program"
         )
-    outputs = [pin for pin in program.pins if pin.direction == "output"]
+    outputs = [pin for pin in program.pins if pin.direction in ("output", "inout")]
     seen_pins = dict(observed_pins or {})
     for pin in outputs:
         if len(seen_pins.get(pin.name, ())) != len(program.cycles):
@@ -601,8 +614,13 @@ def _check_reset_pins(
 
 
 def _driven_cells(plan: BsrPlan) -> list:
-    """The cells whose pins the program drives, in chain order: a column each."""
-    return [c for c in plan.cells if c.function in (BsrFunction.INPUT, BsrFunction.CLOCK)]
+    """The cells whose pins the program drives, in chain order: a column each. An inout's
+    pad is driven (by the tester) wherever the register has released it."""
+    return [
+        c
+        for c in plan.cells
+        if c.function in (BsrFunction.INPUT, BsrFunction.CLOCK, BsrFunction.BIDIR)
+    ]
 
 
 class _Script:
@@ -645,9 +663,16 @@ def _boundary_tests(
     clocks = [c for c in driven if c.function is BsrFunction.CLOCK]
     data_pins = [
         c for c in driven
-        if c.function is BsrFunction.INPUT and c.port_name not in resets
+        if c.function in (BsrFunction.INPUT, BsrFunction.BIDIR) and c.port_name not in resets
     ]
-    outputs = [i for i, c in enumerate(plan.cells) if c.function is BsrFunction.OUTPUT2]
+    # The cells whose pins the register drives under EXTEST: outputs, and an inout's data
+    # cell, whose control cell must hold 1 (load) for the register to drive the pad.
+    outputs = [
+        i
+        for i, c in enumerate(plan.cells)
+        if c.function in (BsrFunction.OUTPUT2, BsrFunction.BIDIR)
+    ]
+    controls = [c.disable_cell_index for c in plan.cells if c.function is BsrFunction.BIDIR]
     p = [(k + 1) % 2 for k in range(len(data_pins))]  # 1010...
     q = [(k + 1) % 2 for k in range(len(outputs))]
     not_p, not_q = [1 - v for v in p], [1 - v for v in q]
@@ -670,10 +695,14 @@ def _boundary_tests(
         return vector
 
     def load(values: Sequence[int]) -> int:
-        """TDI value that leaves ``values`` in the output cells' shift bits."""
+        """TDI value that leaves ``values`` in the output cells' shift bits. An inout's
+        control cell holds 1 -- the register drives its pad -- unless every value is 0,
+        which releases the pads."""
         cells = [0] * count
         for index, value in zip(outputs, values):
             cells[index] = value
+        for index in controls:
+            cells[index] = int(any(values))
         return bits_to_int(list(reversed(cells)))
 
     def ir(script: _Script, opcode: int) -> None:
@@ -709,6 +738,8 @@ def _boundary_tests(
     dr(s, count, load(ones_out))
     s.drive(pins(ones_in))
     dr(s, count, load(zeros_out))
+    if controls:
+        dr(s, count, load(zeros_out))  # the pads were released: the tester drives them 1
     s.drive(pins(zeros_in))
     dr(s, length, sentinel)
     tests.append(s.test("boundary_extest"))
@@ -1107,8 +1138,10 @@ def _integrity_tests(
 
 class _Pins:
     """The pin columns of a boundary design's program, built cycle by cycle: the input
-    pins as driven, and each output pin's value where both lockstep boundary models agree
-    that EXTEST drives it."""
+    pins as driven, each output pin's value where both lockstep boundary models agree
+    that EXTEST drives it, and each inout pad's: driven by the tester under EXTEST while the
+    register has released it (the drive vector's value for it), else checked against the
+    value the register drives."""
 
     def __init__(
         self,
@@ -1119,6 +1152,10 @@ class _Pins:
         self.plan = plan
         self.registers = list(registers)
         self.inputs = _driven_cells(plan)
+        self.index_of = [plan.cells.index(c) for c in self.inputs]
+        self.pads = {k for k, c in enumerate(self.inputs) if c.function is BsrFunction.BIDIR}
+        self.pad_drive: dict[int, list[str]] = {k: [] for k in self.pads}
+        self.pad_care: dict[int, list[str]] = {k: [] for k in self.pads}
         self.outputs = [
             i for i, c in enumerate(plan.cells) if c.function is BsrFunction.OUTPUT2
         ]
@@ -1139,17 +1176,36 @@ class _Pins:
     def cycle(
         self, drive: Sequence[int], models: Sequence[TapModel], trst_n: int = 1
     ) -> None:
-        """One TCK period, before its rising edge: ``drive`` the input pins, and record
-        what the outputs read. The resets are asserted while TRST is."""
+        """One TCK period, before its rising edge: ``drive`` the input pins and the pads,
+        and record what the outputs read. The resets are asserted while TRST is."""
         values = list(drive) if drive else list(self.idle)
         if not trst_n:
             for index, level in self.asserted.items():
                 values[index] = level
-        for column, cell, value in zip(self.driven, self.inputs, values):
-            column.append(str(value))
-            for register in self.registers:
-                register.set_pin(cell.port_name, cell.bit, value)
         extest = models[0].instruction is Instruction.EXTEST
+        for k, (column, cell, value) in enumerate(zip(self.driven, self.inputs, values)):
+            if k not in self.pads:
+                column.append(str(value))
+                for register in self.registers:
+                    register.set_pin(cell.port_name, cell.bit, value)
+                continue
+            index = self.index_of[k]
+            chip = self.registers[0].drives(index, extest=extest)
+            if chip != self.registers[1].drives(index, extest=extest):
+                raise TapIntegrityError(
+                    f"the boundary models disagree on whether pad {cell.port_name!r} is driven"
+                )
+            # Outside EXTEST the design drives the pad, which the models don't know: the tester
+            # leaves it alone. Under EXTEST it drives the pad the register has released.
+            tester = extest and not chip
+            for register in self.registers:
+                register.set_pad(cell.port_name, cell.bit, value if tester else None)
+            driven = str(value) if tester else "0"
+            if chip:
+                driven = str(self.registers[0].pin_value(index, extest=extest))
+            column.append(driven)
+            self.pad_drive[k].append("1" if tester else "0")
+            self.pad_care[k].append("1" if chip else "0")
         for value_column, care_column, index in zip(self.values, self.cares, self.outputs):
             low, high = (r.pin_value(index, extest=extest) for r in self.registers)
             care = extest and low == high
@@ -1159,7 +1215,19 @@ class _Pins:
     def columns(self) -> tuple[PinColumn, ...]:
         inputs = tuple(
             PinColumn(c.port_name, c.bit, "input", "".join(column))
-            for c, column in zip(self.inputs, self.driven)
+            for k, (c, column) in enumerate(zip(self.inputs, self.driven))
+            if k not in self.pads
+        )
+        pads = tuple(
+            PinColumn(
+                self.inputs[k].port_name,
+                self.inputs[k].bit,
+                "inout",
+                "".join(self.driven[k]),
+                "".join(self.pad_care[k]),
+                "".join(self.pad_drive[k]),
+            )
+            for k in sorted(self.pads)
         )
         outputs = tuple(
             PinColumn(
@@ -1171,7 +1239,7 @@ class _Pins:
             )
             for index, values, cares in zip(self.outputs, self.values, self.cares)
         )
-        return inputs + outputs
+        return inputs + outputs + pads
 
 
 def _expected_cycles(

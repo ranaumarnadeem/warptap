@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from warptap.bsr_plan import BsrFunction, BsrPlan
+from warptap.bsr_plan import BsrCell, BsrFunction, BsrPlan
 from warptap.errors import WarptapError
 from warptap.icl_model import InstrumentDirection, PhysicalGraph
 from warptap.netlist import Bit, Module, Netlist, PortInfo
@@ -69,15 +69,15 @@ class BsrInsertError(WarptapError):
     port, rather than guessing and silently emitting something wrong."""
 
 
-def _find_existing_tristate_driver(top_mod: Module, bit: Bit) -> tuple[list[Bit], list[Bit]]:
+def _tristate_driver(top_mod: Module, bit: Bit) -> tuple[str, int, Bit, Bit]:
     """Find the cell driving port bit ``bit`` through the standard
     ``assign io = enable ? drive_val : 1'bz;`` idiom: a ``$mux`` whose ``Y`` includes the bit
-    (a multi-bit ``io`` is one wide ``$mux`` sharing its ``S``). Returns
-    ``(drive_value_bits, enable_bits)``, one bit each. Raises :class:`BsrInsertError`,
+    (a multi-bit ``io`` is one wide ``$mux`` sharing its ``S``). Returns ``(cell name, lane
+    of the bit in Y, drive value bit, enable bit)``. Raises :class:`BsrInsertError`,
     naming the bit, if no such driver is found or its polarity isn't the expected
     ``S ? B : A``-with-``A=="z"`` shape (any other shape is a real, distinct case
     this v1 doesn't attempt to guess at)."""
-    for cell in top_mod.data.get("cells", {}).values():
+    for name, cell in top_mod.data.get("cells", {}).items():
         if cell.get("type") != "$mux":
             continue
         connections = cell.get("connections", {})
@@ -91,7 +91,7 @@ def _find_existing_tristate_driver(top_mod: Module, bit: Bit) -> tuple[list[Bit]
             connections.get("S", []),
         )
         if a_bits[lane] == "z":
-            return [b_bits[lane]], s_bits  # Y = S ? B : z -- driven (by B) when S=1
+            return name, lane, b_bits[lane], s_bits[0]  # Y = S ? B : z -- driven by B when S=1
         raise BsrInsertError(
             f"found a $mux driving bit {bit} but its 'z' operand isn't in "
             "the expected position (A) -- polarity not handled by this v1"
@@ -101,6 +101,20 @@ def _find_existing_tristate_driver(top_mod: Module, bit: Bit) -> tuple[list[Bit]
         f"{bit} -- bidir port insertion needs the design's own drive-value/"
         "enable signals to preserve, and none could be found"
     )
+
+
+def _pad_port(cell: BsrCell) -> str:
+    """The port a cell serves: a control cell is named for its pad's enable, ``<port>_oe``."""
+    if cell.function is BsrFunction.CONTROL:
+        return cell.port_name.removesuffix("_oe")
+    return cell.port_name
+
+
+def _find_existing_tristate_driver(top_mod: Module, bit: Bit) -> tuple[list[Bit], list[Bit]]:
+    """:func:`_tristate_driver`'s drive value and enable, as ``([drive_value_bit],
+    enable_bits)`` -- the enable bits are the driver's whole ``S``."""
+    name, _lane, value, _enable = _tristate_driver(top_mod, bit)
+    return [value], list(top_mod.data["cells"][name]["connections"]["S"])
 
 
 def _bit_position(port: PortInfo, bit: int | None) -> int:
@@ -539,6 +553,8 @@ def _check_two_state(
         BsrFunction.INPUT: "input",
         BsrFunction.CLOCK: "input",
         BsrFunction.OUTPUT2: "output",
+        BsrFunction.CONTROL: "inout",
+        BsrFunction.BIDIR: "inout",
     }
     for cell in plan.cells:
         if cell.function not in direction_of:
@@ -546,15 +562,21 @@ def _check_two_state(
                 f"a two-state plan has no {cell.function.value} cell "
                 f"(cell {cell.cell_number})"
             )
-        if cell.port_name not in ports:
-            raise BsrInsertError(f"{top!r} has no port {cell.port_name!r} for a cell")
-        port = ports[cell.port_name]
+        # A control cell is named for the pad's enable ("<port>_oe"), not the port.
+        port_name = _pad_port(cell)
+        if port_name not in ports:
+            raise BsrInsertError(f"{top!r} has no port {port_name!r} for a cell")
+        port = ports[port_name]
         if port.direction != direction_of[cell.function]:
             raise BsrInsertError(
                 f"cell {cell.cell_number} is an {cell.function.value} cell for the "
                 f"{port.direction} port {port.name!r}"
             )
-        _bit_position(port, cell.bit)
+        position = _bit_position(port, cell.bit)
+        if cell.function is BsrFunction.BIDIR:
+            # The design's own tri-state driver is kept, fed through the register: it has
+            # to be one this insertion can find (raises, naming the bit).
+            _tristate_driver(top_mod, port.bits[position])
     if chip_reset is not None:
         reset = ports.get(chip_reset)
         if reset is None or reset.direction != "input" or len(reset.bits) != 1:
@@ -653,13 +675,17 @@ def _insert_two_state(
 
     prev_so: list[Bit] = tdi_bits
     detached_pins: dict[str, list[Bit]] = {}
+    # An inout bit's design drive data and the net its control cell's mode mux drives (the
+    # tri-state driver's enable), from its control cell to the bidir cell after it.
+    pad_drive: dict[tuple[str, int], tuple[list[Bit], list[Bit]]] = {}
     for cell in plan.cells:
         name = f"warptap_bsr_{cell.cell_number}"
         attributes = {
             "warptap_bsr_cell_number": cell.cell_number,
             "warptap_bsr_port_name": cell.port_name,
         }
-        position = _bit_position(port_info_by_name[cell.port_name], cell.bit)
+        port_name = _pad_port(cell)
+        position = _bit_position(port_info_by_name[port_name], cell.bit)
         so_bits = top_mod.new_wire(1, name=f"{name}_so")
         # A clock's cell is an input's: capture and shift, nothing driven (BC_4).
         if cell.function in (BsrFunction.INPUT, BsrFunction.CLOCK):
@@ -680,10 +706,36 @@ def _insert_two_state(
                 attributes=attributes,
             )
         else:
-            if cell.port_name not in detached_pins:
-                top_mod.detach_port(cell.port_name)
-                detached_pins[cell.port_name] = top_mod.port_bits(cell.port_name)
-            pin_bits = [detached_pins[cell.port_name][position]]
+            pad = port_bits_by_name[port_name][position]
+            if cell.function is BsrFunction.OUTPUT2:
+                if cell.port_name not in detached_pins:
+                    top_mod.detach_port(cell.port_name)
+                    detached_pins[cell.port_name] = top_mod.port_bits(cell.port_name)
+                # The cell captures the pin, which its mode mux drives: the design's drive,
+                # or the cell's update stage under EXTEST.
+                captured = muxed = [detached_pins[cell.port_name][position]]
+                func_bits = [pad]
+            elif cell.function is BsrFunction.CONTROL:
+                # An inout pad: the design's own tri-state driver stays, but its enable and
+                # data now come through the register, and it no longer reaches the pad.
+                # The control cell holds the enable (and captures it where the driver reads
+                # it); the bidir cell that follows holds the data and captures the pad.
+                driver, lane, data_bit, enable_bit = _tristate_driver(top_mod, pad)
+                top_mod.data["cells"][driver]["connections"]["Y"][lane] = top_mod.alloc_bit()
+                captured = muxed = top_mod.new_wire(1, name=f"{name}_pin")
+                func_bits = [enable_bit]
+                pad_drive[(port_name, position)] = ([data_bit], muxed)
+            else:  # BIDIR
+                data_bits, enable_bits = pad_drive.pop((port_name, position))
+                muxed = top_mod.new_wire(1, name=f"{name}_pin")
+                captured, func_bits = [pad], data_bits
+                top_mod.add_cell(
+                    f"{name}_drive",
+                    "$mux",
+                    parameters={"WIDTH": 1},
+                    port_directions={"A": "input", "B": "input", "S": "input", "Y": "output"},
+                    connections={"A": ["z"], "B": muxed, "S": enable_bits, "Y": [pad]},
+                )
             po_bits = top_mod.new_wire(1, name=f"{name}_po")
             top_mod.add_cell(
                 name,
@@ -694,7 +746,7 @@ def _insert_two_state(
                     "tck": "input", "trst_n": "input",
                 },
                 connections={
-                    "pin": pin_bits, "si": prev_so, "so": so_bits, "po": po_bits,
+                    "pin": captured, "si": prev_so, "so": so_bits, "po": po_bits,
                     "capture_dr": bsr_capture_bits, "shift_dr": bsr_shift_bits,
                     "update_dr": bsr_update_bits, "tck": tck_bits, "trst_n": trst_n_bits,
                 },
@@ -708,8 +760,8 @@ def _insert_two_state(
                     "func": "input", "test": "input", "mode": "input", "pin": "output",
                 },
                 connections={
-                    "func": [port_bits_by_name[cell.port_name][position]],
-                    "test": po_bits, "mode": extest_mode_bits, "pin": pin_bits,
+                    "func": func_bits,
+                    "test": po_bits, "mode": extest_mode_bits, "pin": muxed,
                 },
                 attributes={"warptap_bsr_mode_mux_of": cell.cell_number},
             )

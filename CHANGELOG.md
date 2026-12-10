@@ -15,7 +15,17 @@ integrity programs as 0.0.7 (`tests/test_existing_insertions_unchanged.py`).
   output's mode mux is a cell of its own (`warptap_bsr_<n>_mode`, module `bsr_mode_mux`) on the
   functional path, the instruction decode and gated strobes are in one module
   (`warptap_bsr_decode`, `bsr_decode`), and the output cell (`bc2_output2`) captures the pin
-  side of its mux. An inout is refused.
+  side of its mux. An inout gets a control cell and a bidirectional one (see below).
+- **Inout pads in a two-state plan**: each bit gets a `BC_1` control cell (`CONTROL`) and a `BC_7`
+  bidirectional cell (`BIDIR`), both `bc2_output2` cells with a mode mux each. The design's own
+  tri-state driver (`assign io = oe ? v : 1'bz;`) is kept: its enable and data come through the
+  two mode muxes (`warptap_bsr_<n>_drive`, a `$mux` with a `z` operand), and the pad -- the net
+  the design reads -- is not moved. The bidir cell captures the pad whoever drives it; under
+  EXTEST the register drives the pad while its control cell holds 1 and releases it at 0.
+  `TwoStateBoundaryRegister` models them (`set_pad`, `drives`). The integrity program has an
+  `inout` pin per pad bit (`value`, `drive`, `care`: the tester drives a released pad, the
+  program checks a driven one) and one more EXTEST scan with the pads released; a design without
+  an inout builds the program it always did.
 - **A boundary register and an IJTAG network on one TAP**: `insert_bsr(..., graph=,
   ijtag_access_opcode=, chip_reset=, chip_reset_active_low=)` with a two-state plan. The TAP is
   `tap_core_access`: IJTAG_ACCESS selects the network alone, EXTEST, SAMPLE and PRELOAD keep the

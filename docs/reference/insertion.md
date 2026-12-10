@@ -46,8 +46,17 @@ control cell, and `insert_bsr` then adds no tri-state driver for the outputs:
 | `warptap_bsr_decode` | `bsr_decode` | the instruction decode and the gated strobes: the cells capture, shift and update only under EXTEST and SAMPLE/PRELOAD |
 
 An output cell captures the pin side of its mux, so under EXTEST it reads back what it drives
-and under SAMPLE what the design drives. An inout is refused: exclude it or use the three-state
-style.
+and under SAMPLE what the design drives.
+
+An inout gets two cells per bit, in either style: a control cell (`BC_1`, the driver's enable) and
+a bidirectional one (`BC_7`, its data), each a `bc2_output2` with a mode mux of its own. The two-state
+style keeps the design's own tri-state driver (`assign io = oe ? v : 1'bz;`, the `$mux` with a `z`
+operand Yosys makes of it) and feeds it through those muxes -- a new driver cell
+`warptap_bsr_<n>_drive` takes their outputs -- so the pad stays the net the design reads. Under EXTEST
+the register drives the pad while its control cell holds 1, and releases it at 0; the bidirectional
+cell captures the pad itself whoever drives it, and the control cell the enable the driver sees. A
+pad nothing in the design drives through such a `$mux` is refused. The integrity program drives a
+released pad (an `inout` pin with a `drive` column) and checks a driven one (`care`).
 
 Such a design can carry an IJTAG network on the same TAP:
 

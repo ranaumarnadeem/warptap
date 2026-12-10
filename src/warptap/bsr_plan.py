@@ -15,7 +15,10 @@ output or inout bit a control cell and a driven cell, and the pin a tri-state dr
 ``"two_state"`` gives each output bit one cell and no tri-state driver at all: the pin is
 driven through a mode mux of its own, always. It suits a flow that can't hold tri-state
 logic (a two-valued simulator, say), and it is the style a design with an IJTAG network on
-the same TAP uses. It can't serve an inout.
+the same TAP uses. An inout gets the same pair of cells (a control cell and a bidirectional
+one) in either style, and the design's own tri-state driver is kept: in the two-state style it
+is fed through the register's mode muxes, where the three-state style replaces it with a
+``$tribuf`` of its own.
 """
 
 from __future__ import annotations
@@ -127,8 +130,8 @@ def build_bsr_plan(
     own control cell: an inout bus's bits can each have their own enable.
 
     With ``output_style="two_state"`` an output bit gets a single ``BC_2`` cell
-    (:attr:`BsrFunction.OUTPUT2`) and no control cell; an inout raises ValueError (exclude it,
-    or use the three-state style). Anything not in :data:`OUTPUT_STYLES` raises ValueError.
+    (:attr:`BsrFunction.OUTPUT2`) and no control cell; an inout bit still gets a control cell and
+    a bidirectional ``BC_7`` cell. Anything not in :data:`OUTPUT_STYLES` raises ValueError.
 
     With ``observe_clocks`` a port in ``clock_ports`` (an input; two_state only) gets an
     observe-only ``BC_4`` cell per bit (:attr:`BsrFunction.CLOCK`) instead of being skipped:
@@ -162,11 +165,6 @@ def build_bsr_plan(
                 "(expected 'input', 'output', or 'inout')"
             )
 
-        if two_state and port.direction == "inout":
-            raise ValueError(
-                f"a two-state boundary register can't serve inout port {port.name!r}: exclude "
-                "it, or use output_style='three_state'"
-            )
         bits = (
             [bsr_port.hdl_bit(p) for p in range(bsr_port.width)] if bsr_port.is_vector else [None]
         )
@@ -185,7 +183,7 @@ def build_bsr_plan(
                 )
                 cell_number += 1
                 continue
-            if two_state:
+            if two_state and port.direction == "output":
                 cells.append(
                     BsrCell(cell_number, "BC_2", port.name, BsrFunction.OUTPUT2, 0, None, bit)
                 )

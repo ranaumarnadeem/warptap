@@ -1,6 +1,8 @@
 """Play a ``warptap-tck-program`` with pins on an inserted design under Icarus: one TCK period
 per line, TMS/TDI/TRST_N and the program's input pins applied after TCK falls, TDO and the
-program's output pins sampled before it rises. Every other input of the design is held at 0
+program's output pins sampled before it rises. An inout pad is driven by the testbench through
+a tri-state buffer of its own (the program's ``value`` where its ``drive`` is 1, released
+where it is 0) and sampled like an output. Every other input of the design is held at 0
 (``tests/fixtures/two_state.v``'s ``rst_n`` among them, which keeps its core flops reset and
 every core output a function of the inputs)."""
 
@@ -20,8 +22,9 @@ def _testbench(netlist: Netlist, top: str, program: IntegrityProgram) -> Tuple[s
     """The testbench text, and the names of the pins it samples, in order."""
     ports = netlist.module(top).ports()
     driven = [p for p in program.pins if p.direction == "input"]
-    observed = [p for p in program.pins if p.direction == "output"]
-    declare, connect, hold = [], [], []
+    pads = [p for p in program.pins if p.direction == "inout"]
+    observed = [p for p in program.pins if p.direction in ("output", "inout")]
+    declare, connect, hold, tester = [], [], [], []
     for port in ports:
         kind = "reg" if port.direction == "input" else "wire"
         high = port.offset + len(port.bits) - 1
@@ -35,6 +38,11 @@ def _testbench(netlist: Netlist, top: str, program: IntegrityProgram) -> Tuple[s
         return pin.port if pin.bit is None else f"{pin.port}[{pin.bit}]"
 
     columns = ["tms", "tdi", "trst_n", *(ref(p) for p in driven)]
+    for k, pin in enumerate(pads):
+        declare.append(f"    reg pv{k}, pd{k};")
+        hold.append(f"        pv{k} = 0; pd{k} = 0;")
+        tester.append(f"    assign {ref(pin)} = pd{k} ? pv{k} : 1'bz;")
+        columns += [f"pv{k}", f"pd{k}"]
     read = " ".join(["%d"] * len(columns))
     values = ", ".join(f"v{i}" for i in range(len(columns)))
     apply = "\n".join(f"            {name} = v{i};" for i, name in enumerate(columns))
@@ -43,6 +51,7 @@ def _testbench(netlist: Netlist, top: str, program: IntegrityProgram) -> Tuple[s
     text = f"""`timescale 1ns/1ps
 module tb;
 {chr(10).join(declare)}
+{chr(10).join(tester)}
     {top} dut (
 {("," + chr(10)).join(connect)}
     );
@@ -70,10 +79,14 @@ endmodule
 
 def _stimulus(program: IntegrityProgram) -> str:
     driven = [p for p in program.pins if p.direction == "input"]
+    pads = [p for p in program.pins if p.direction == "inout"]
     lines = []
     for index, cycle in enumerate(program.cycles):
         values = [cycle.tms, cycle.tdi, cycle.trst_n]
         values += [int(p.value[index]) for p in driven]
+        for pad in pads:
+            values += [int(pad.value[index]) if pad.drive[index] == "1" else 0]
+            values += [int(pad.drive[index])]
         lines.append(" ".join(str(v) for v in values))
     return "\n".join(lines) + "\n"
 
