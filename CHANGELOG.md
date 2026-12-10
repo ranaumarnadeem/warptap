@@ -5,6 +5,8 @@ implementation stage.
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-10
+
 ### Behavior changes
 
 - **The inserted ScanMux keeps its select register on the scan path while an arm is
