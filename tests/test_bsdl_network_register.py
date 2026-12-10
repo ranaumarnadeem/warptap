@@ -45,6 +45,15 @@ NETWORKS = {
     "flat": ((_sib("a"), _sib("b"), _sib("c")), 3),
     "nested": ((SibNode("sib_h", None, nested=(_sib("a"), _sib("b"))), _sib("c")), 2),
     "mux": ((_sib("a"), _mux(1)), 1 + 2),
+    # The top-level always-on registers count; the one in the closed SIB's segment doesn't.
+    "always_on": (
+        (
+            InstrumentNode("head", 2, 0),
+            SibNode("sib_h", None, nested=(InstrumentNode("seg", 4, 0), _sib("a"))),
+            InstrumentNode("tail", 1, 0),
+        ),
+        2 + 1 + 1,
+    ),
     "mux_arm_on_value_0": ((_sib("a"), _mux(0)), 1 + 3 + 2),  # selected at reset, so on the path
 }
 

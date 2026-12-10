@@ -19,6 +19,7 @@ from warptap.icl_model import (
     ScanMuxNode,
     SibNode,
     SignalBinding,
+    iter_instruments,
     resolve_dotted_address,
     slot_name,
     validate_one_hot_data_group,
@@ -198,11 +199,133 @@ def test_validate_physical_graph_rejects_a_scan_mux_name_colliding_with_a_sib_na
         validate_physical_graph(PhysicalGraph(chain=(mux, sib)))
 
 
+def test_validate_physical_graph_rejects_one_instrument_name_under_two_sibs():
+    graph = PhysicalGraph(chain=(SibNode("sib_a", _instrument("dup")), SibNode("sib_b", _instrument("dup"))))
+    with pytest.raises(ICLModelError, match="instrument name 'dup'"):
+        validate_physical_graph(graph)
+
+
+def test_validate_physical_graph_rejects_a_repeated_instrument_name_at_any_depth_or_kind():
+    """Across nesting depths, between mux arms, and between an always-on slot and a SIB's own
+    instrument: one flat instrument namespace for the whole tree."""
+    deep = SibNode("sib_outer", None, nested=(SibNode("sib_inner", _instrument("x")),))
+    arms = ScanMuxNode("mux_a", select_width=1, arms=(_leaf_arm(0, "x"), _leaf_arm(1, "y")))
+    for graph in (
+        PhysicalGraph(chain=(deep, SibNode("sib_top", _instrument("x")))),
+        PhysicalGraph(chain=(ScanMuxNode("mux_b", select_width=1, arms=(_leaf_arm(0, "x"), _leaf_arm(1, "x"))),)),
+        PhysicalGraph(chain=(arms, SibNode("sib_h", None, nested=(_instrument("x"), _instrument("z"))))),
+        PhysicalGraph(chain=(_instrument("x"), _instrument("x"))),
+    ):
+        with pytest.raises(ICLModelError, match="instrument name 'x'"):
+            validate_physical_graph(graph)
+
+
+def test_validate_physical_graph_lets_an_instrument_share_a_slots_name():
+    """Slot names and instrument names are separate namespaces (open maps hold slot names,
+    PDL targets and held values hold instrument names). ICL import can give a SIB and its
+    instrument one name: instances warptap_a and warptap_instr_a both import as "a"."""
+    graph = PhysicalGraph(chain=(
+        SibNode("a", _instrument("a")),
+        ScanMuxNode("m", select_width=1, arms=(_leaf_arm(0, "m"), _leaf_arm(1, "n"))),
+    ))
+    validate_physical_graph(graph)  # must not raise
+
+
 def test_slot_name_reads_the_right_field_for_each_kind():
     mux = ScanMuxNode("mux_a", select_width=1, arms=(_leaf_arm(0, "a"), _leaf_arm(1, "b")))
     sib = SibNode("sib_a", _instrument("a"))
     assert slot_name(mux) == "mux_a"
     assert slot_name(sib) == "sib_a"
+
+
+def test_slot_name_refuses_an_always_on_instrument():
+    """Open maps are keyed by slot names; an always-on slot has no select state to key."""
+    with pytest.raises(TypeError, match="aon"):
+        slot_name(_instrument("aon"))
+
+
+# --- always-on instruments: a bare InstrumentNode as a chain slot ----------------------------
+
+
+def test_validate_physical_graph_accepts_always_on_slots_at_the_top_level():
+    graph = PhysicalGraph(chain=(_instrument("head"), SibNode("sib_a", _instrument("a")), _instrument("tail")))
+    validate_physical_graph(graph)  # must not raise
+    validate_physical_graph(PhysicalGraph(chain=(_instrument("only"),)))  # must not raise
+
+
+def test_validate_physical_graph_accepts_always_on_slots_in_a_sibs_nested_chain():
+    in_series = SibNode("sib_s", None, nested=(_instrument("s1"), _instrument("s2"), _instrument("s3")))
+    beside = SibNode("sib_b", None, nested=(SibNode("sib_x", _instrument("x")), _instrument("b1")))
+    validate_physical_graph(PhysicalGraph(chain=(in_series, beside)))  # must not raise
+
+
+def test_validate_physical_graph_accepts_always_on_slots_in_a_mux_arm():
+    mux = ScanMuxNode("mux_a", select_width=2, arms=(
+        ScanArm(values=(1,), nested=(_instrument("p1"), _instrument("p2"))),
+        ScanArm(values=(2,), nested=(_instrument("q1"), SibNode("sib_q", _instrument("q2")))),
+    ))
+    validate_physical_graph(PhysicalGraph(chain=(mux,)))  # must not raise
+
+
+def test_validate_physical_graph_still_checks_slots_beside_always_on_ones():
+    graph = PhysicalGraph(chain=(_instrument("aon"), SibNode("sib_empty", instrument=None)))
+    with pytest.raises(ICLModelError, match="sib_empty"):
+        validate_physical_graph(graph)
+
+
+def test_validate_physical_graph_rejects_a_sib_whose_nested_chain_is_one_always_on_instrument():
+    """The same network as SibNode("sib_w", instrument=...): only that canonical form is
+    accepted, so every consumer sees one shape for it."""
+    graph = PhysicalGraph(chain=(SibNode("sib_w", None, nested=(_instrument("reg"),)),))
+    with pytest.raises(ICLModelError, match=r"sib_w.*'reg'.*instrument="):
+        validate_physical_graph(graph)
+
+
+def test_validate_physical_graph_rejects_an_arm_whose_nested_chain_is_one_always_on_instrument():
+    mux = ScanMuxNode("mux_a", select_width=2, arms=(
+        ScanArm(values=(1,), nested=(_instrument("reg"),)),
+        _leaf_arm(2, "b"),
+    ))
+    with pytest.raises(ICLModelError, match=r"mux_a.*arm 0.*instrument="):
+        validate_physical_graph(PhysicalGraph(chain=(mux,)))
+
+
+def test_iter_instruments_walks_tdi_side_first_and_depth_first():
+    """Per slot in chain order; a hierarchy SIB's nested chain before the next slot; a mux's
+    arms in declaration order, each arm's nested chain before the next arm."""
+    graph = PhysicalGraph(chain=(
+        SibNode("sib_a", _instrument("a")),
+        SibNode("sib_h", None, nested=(
+            SibNode("sib_b", _instrument("b")),
+            SibNode("sib_h2", None, nested=(SibNode("sib_c", _instrument("c")),)),
+            SibNode("sib_d", _instrument("d")),
+        )),
+        ScanMuxNode("mux_m", select_width=2, arms=(
+            ScanArm(values=(2,), nested=(SibNode("sib_e", _instrument("e")),)),
+            _leaf_arm(1, "f"),
+        )),
+        SibNode("sib_g", _instrument("g")),
+    ))
+    assert [ins.name for ins in iter_instruments(graph.chain)] == list("abcdefg")
+
+
+def test_iter_instruments_yields_always_on_slots_where_they_sit():
+    chain = (
+        _instrument("top_aon"),
+        SibNode("sib_h", None, nested=(
+            _instrument("series_1"),
+            _instrument("series_2"),
+            SibNode("sib_x", _instrument("x")),
+        )),
+        ScanMuxNode("mux_m", select_width=2, arms=(
+            ScanArm(values=(1,), nested=(_instrument("arm_aon"), SibNode("sib_y", _instrument("y")))),
+            _leaf_arm(2, "z"),
+        )),
+        _instrument("tail_aon"),
+    )
+    assert [ins.name for ins in iter_instruments(chain)] == [
+        "top_aon", "series_1", "series_2", "x", "arm_aon", "y", "z", "tail_aon",
+    ]
 
 
 def _reg(name: str, address: int, width: int = 8) -> OneHotDataRegister:

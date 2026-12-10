@@ -1,7 +1,9 @@
 """Static PDL retargeting for SIB networks (implementation_plan.md §7 Stage 4, §3.3). Answers
 exactly one question: which SIBs/muxes must be OPEN (and, for a mux, which arm) to reach a
 named instrument. Every other slot in the network stays CLOSED/bypassing during the resulting
-phase-1 Capture-Shift-Update sequence.
+phase-1 Capture-Shift-Update sequence. An always-on instrument (a bare
+:class:`~warptap.icl_model.InstrumentNode` in a chain) needs only its ancestors open, and it
+can sit anywhere in the tree.
 
 This is a plain static-reachability question, not dynamic reachability -- IEEE 1687's
 ``existPr``/conditional-instrument-presence mechanism is a provably bounded-horizon SAT-class
@@ -14,7 +16,7 @@ from __future__ import annotations
 from typing import NamedTuple, Union
 
 from warptap.errors import WarptapError
-from warptap.icl_model import ChainSlot, PhysicalGraph, ScanMuxNode
+from warptap.icl_model import ChainSlot, InstrumentNode, PhysicalGraph, ScanMuxNode
 
 
 class SibRetargetError(WarptapError):
@@ -49,6 +51,8 @@ def _normalize_open(open_set: Union[frozenset, dict]) -> dict:
 def _search(
     node: ChainSlot, instrument_name: str, path: tuple[PathStep, ...]
 ) -> tuple[PathStep, ...] | None:
+    if isinstance(node, InstrumentNode):  # always on: no step of its own
+        return path if node.name == instrument_name else None
     if isinstance(node, ScanMuxNode):
         for arm in node.arms:
             value = arm.values[0]  # v1: exactly one value per arm (validated upstream)
@@ -78,10 +82,12 @@ def open_path_to(
 ) -> tuple[PathStep, ...]:
     """The ancestor chain that must be OPEN (and, for any mux ancestor, the specific arm) to
     reach ``instrument_name``, root-to-leaf (index 0 nearest TDI, the same top-level order
-    ``graph.chain`` itself uses; the last element always names the leaf slot that directly
-    gates the instrument). For a directly-gated top-level instrument on a plain SibNode (the
-    only shape possible before nested/ScanMux networks), this is exactly
-    ``(PathStep(that_sib_name, 1),)``.
+    ``graph.chain`` itself uses). For an instrument a SIB or a mux arm gates directly, the
+    last element names that slot. For a directly-gated top-level instrument on a plain SibNode
+    (the only shape possible before nested/ScanMux networks), this is exactly
+    ``(PathStep(that_sib_name, 1),)``. An always-on instrument has no select step of its own:
+    its path is its ancestors only (the SIB or arm whose nested chain holds it is the last
+    element), and a top-level one has an empty path.
 
     ``network_configuration`` (implementation_plan.md §3.3) names whatever SIBs are
     *currently* open, ahead of a future SAT-based ``existPr`` extension whose answer would
@@ -92,8 +98,8 @@ def open_path_to(
     open" state itself to size phase 1 of each ``iApply``, per implementation_plan.md §7
     Stage 5 §3.)
 
-    Raises :class:`SibRetargetError`, naming ``instrument_name``, if no slot in ``graph``
-    gates an instrument by that name."""
+    Raises :class:`SibRetargetError`, naming ``instrument_name``, if ``graph`` holds no
+    instrument by that name."""
     del network_configuration  # v1: accepted for the future existPr seam, unused today
     for node in graph.chain:
         found = _search(node, instrument_name, ())
@@ -105,6 +111,8 @@ def open_path_to(
 def _search_by_sib_name(
     node: ChainSlot, sib_name: str, path: tuple[PathStep, ...], target_value: int
 ) -> tuple[PathStep, ...] | None:
+    if isinstance(node, InstrumentNode):  # always on: no slot name, nothing below it
+        return None
     if isinstance(node, ScanMuxNode):
         if node.mux_name == sib_name:
             return path + (PathStep(node.mux_name, target_value),)
@@ -144,7 +152,8 @@ def path_to_sib_name(
     resolves to a SIB.
 
     Raises :class:`SibRetargetError`, naming ``sib_name``, if no slot in ``graph`` has that
-    name."""
+    name. An always-on instrument is never a match: it has no slot name, and instrument names
+    are a separate namespace."""
     for node in graph.chain:
         found = _search_by_sib_name(node, sib_name, (), target_value)
         if found is not None:
@@ -193,12 +202,10 @@ def stage_open_sequence(
     round of just ``{"sib_outer": 1}``, explicitly closing ``sib_inner``. When ``currently_
     open`` already satisfies the whole target (``[]`` returned), nothing is ever explicitly
     addressed either way, so anything else that happened to be open (like ``sib_inner`` here)
-    silently stays open rather than being reset. No existing caller passes a non-default
-    ``currently_open`` to a ``target_open`` that names a hierarchy node with open descendants
-    it doesn't also name (confirmed by grep), so nothing today depends on the old
-    reset-everything-not-named behavior; this is accepted here rather than adding machinery no
-    caller yet needs, mirroring this function's own existing precedent for the same kind of
-    choice (the mux-ancestor-conflict case two paragraphs below).
+    silently stays open rather than being reset. ``PDLInterpreter.iApply`` passes such a
+    target for an always-on target in a SIB's segment (its path ends at that SIB) and keeps
+    what stays open: its held values give a WRITE register left open this way its committed
+    value back on every scan through it. No caller needs the rest reset.
 
     Also correct for closing: a currently-open slot that isn't in the final required set is
     simply never included at any round (closing has no physical-existence constraint, unlike
@@ -212,7 +219,9 @@ def stage_open_sequence(
 
     Returns ``[{}]`` (a single all-closed round), unconditionally, for an empty
     ``target_open`` -- never subject to trimming regardless of ``currently_open`` (no existing
-    caller passes both together; kept as the simple, already-correct case it is today). The
+    caller passes both together; kept as the simple, already-correct case it is today). A
+    top-level always-on instrument's empty path gives exactly this; ``tap_integrity``'s
+    ``network_closed`` probe relies on the round being there. The
     caller pairs round ``i``'s ``open_now`` with round ``i - 1``'s result (or the real
     currently-open state for round 0) when calling ``layout_bit_length``/``compose_bits``."""
     open_map = _normalize_open(target_open)

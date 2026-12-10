@@ -21,6 +21,13 @@ implementation stage.
   showed the arm's scan-out. The emitted ICL is unchanged. The private
   `pdl_interpreter._mux_arm_read_chronological_bits` is gone, and `_target_layout` returns
   `(offset, width)`.
+- **Instrument names must be unique across the whole network.** `validate_physical_graph` raises
+  `ICLModelError` for a repeated one; PDL looks instruments up by name alone.
+- **`icl_import.REGISTER_OUTSIDE_SLOT` and `REGISTERS_IN_SERIES` are gone,** from
+  `REJECTION_REASONS` too: those networks import now (see Added).
+- **`insert_sib_network` refuses a network in which two cells would get the same name** (a SIB
+  named `mux_a` and a mux `a`, for instance) with `SibInsertError`, before it changes the
+  netlist. It used to raise `ValueError` halfway through.
 
 ### Fixed
 
@@ -38,9 +45,30 @@ implementation stage.
   coincidence: the SIB closed on the first `iApply`, the mux never switched, and the one bit
   the read compared happened to match. That test now checks the state the read left, and
   `tests/test_scan_mux_downstream_cross_sim.py` covers a SIB after a selected mux on RTL.
+- **`to_pdl` and the faultflow retargeting functions find instruments at any depth.** They
+  searched only top-level SIBs: a nested instrument wasn't found, and a top-level ScanMux raised
+  `AttributeError`.
 
 ### Added
 
+- **Always-on registers: instruments with no SIB, on the scan path whenever their chain is.**
+  `InstrumentSpec(..., always_on=True)`, or an `InstrumentNode` placed directly in a chain, at the
+  top level, in a SIB's segment (beside SIBs, or several in series) or in a ScanMux arm's nested
+  chain. Insertion, the Python model, PDL, ICL, over-shift probes and integrity programs all
+  handle them.
+  - A WRITE one commits on every scan that keeps its chain on the path, so `PDLInterpreter` shifts
+    its last written value back in on each (`sib_layout.compose_bits`'s new `held`). After a chip
+    reset those values are stale until the next write.
+  - The inserted cells are `warptap_aon_<name>_inst_<k>`, with the attribute
+    `warptap_always_on_instrument` and no `warptap_sib_name`.
+  - In the ICL `AccessLink`, a top-level one is listed by its bare instance name.
+  - With `ijtag_access_opcode=None`, SAMPLE/PRELOAD shifts the ones at the network's TDO end, and
+    the integrity program's `sample_preload` test is longer by their width.
+  - Checked on RTL against the model on every TCK cycle, in every position. PDL and integrity
+    programs for networks without them don't change because of this.
+- **`import_icl` reads always-on registers, so 11 of the 25 ITC'16 benchmark networks import, up
+  from 2.** The largest, `NE1200P430`, has 381 SIBs, 430 ScanMuxes and 1629 instruments. Each
+  round-trips through `to_icl`.
 - **`to_bsdl(..., network=graph)` gives IJTAG_ACCESS a register in `REGISTER_ACCESS`,**
   `IJTAG_NETWORK[<n>]`, where `n` is the network's length after a reset, with every SIB closed.
   Without a register UrJTAG 2021.03 drops the instruction; with it, `bsdl dump` lists

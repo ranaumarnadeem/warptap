@@ -52,7 +52,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Union
 
 from warptap.errors import WarptapError
-from warptap.icl_model import ModuleInstance, PhysicalGraph
+from warptap.icl_model import ModuleInstance, PhysicalGraph, iter_instruments
 from warptap.pdl_interpreter import PDLInterpreter
 from warptap.tap_ir import GotoState, PulsePin, Runtest, ShiftDR, ShiftIR
 
@@ -65,9 +65,10 @@ class FaultflowRetargetError(WarptapError):
 
 
 def _instrument_width(graph: PhysicalGraph, instrument_name: str) -> int:
-    for node in graph.chain:
-        if node.instrument is not None and node.instrument.name == instrument_name:
-            return node.instrument.width
+    """The width of the instrument named ``instrument_name``, at any depth of ``graph``."""
+    for instrument in iter_instruments(graph.chain):
+        if instrument.name == instrument_name:
+            return instrument.width
     raise FaultflowRetargetError(f"no instrument named {instrument_name!r} in this network's graph")
 
 

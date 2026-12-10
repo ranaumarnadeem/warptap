@@ -11,6 +11,11 @@ The text is parsed as emitted. Until the fork removed it, ``icl.g4`` had a *lexe
 header as one token, so no AccessLink parsed, the published examples included, and this test
 rewrote the header's whitespace to ``/**/`` first.
 
+A top-level always-on instrument is listed by its bare instance name, which the grammar's
+``accessLink1149_ScanInterface_name`` allows (the ``.<scanInterface>`` part is optional), and its
+instance, with nothing to bind, is written ``{ }``; the always-on cases parse the whole file, those
+lines included.
+
 **What this proves and doesn't.** It shows the emitted block is accepted by an independently
 authored grammar for IEEE 1687's ``accessLink1149_def``, and -- via the controls below -- that the
 harness rejects blocks that break the grammar (no ``BSDLEntity``, no instruction block, an empty
@@ -25,6 +30,8 @@ from __future__ import annotations
 from typing import List, Tuple
 
 import pytest
+from test_icl_emit_always_on import CASES as ALWAYS_ON_CASES
+from test_icl_emit_always_on import ENTRIES as ALWAYS_ON_ENTRIES
 from test_icl_emit_golden import CASES
 
 from warptap.icl_emit import to_icl
@@ -107,6 +114,18 @@ def test_emitted_access_link_parses_and_names_the_expected_things(
     assert links == [
         ("warptap_tap", entity or root.name, [(instruction, _TOP_LEVEL_INTERFACES[case])]),
     ]
+
+
+@pytest.mark.parametrize("case", sorted(ALWAYS_ON_CASES))
+@pytest.mark.parametrize("ijtag_access", [False, True])
+def test_an_access_link_listing_always_on_instruments_bare_parses(case, ijtag_access, parse):
+    graph, root = ALWAYS_ON_CASES[case]()
+    text = to_icl(graph, root, include_access_link=True, ijtag_access=ijtag_access)
+    errors, consumed, links = parse(text)
+    assert errors == []
+    assert consumed
+    instruction = "IJTAG_ACCESS" if ijtag_access else "EXTEST"
+    assert links == [("warptap_tap", root.name, [(instruction, ALWAYS_ON_ENTRIES[case])])]
 
 
 def _module(access_link_body: str) -> str:

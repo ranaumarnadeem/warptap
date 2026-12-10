@@ -30,13 +30,18 @@ has none either).
 ``tap_core``'s ``capture_dr``/``shift_dr``/``update_dr`` are per-state strobes that fire on
 every instruction's DR scan, so, like ``bsr_insert.py``'s ``extest_mode``, one ``$eq`` decode
 cell (``warptap_ijtag_access_decode``, or ``warptap_ijtag_extest_decode`` in the EXTEST mode)
-compares the TAP's current instruction with the network's and drives ``warptap_ijtag_select``,
-every top-level slot's ``select``. Nested slots and WRITE commits are gated through it (a
-SIB's ``nested_active``/``nested_select`` both AND in its own ``select``). Without it, a DR
-scan under ``IDCODE`` (loaded by every reset) or ``BYPASS`` (a board chain passing through)
-shifted, opened and committed the network: two all-ones scans raised every WRITE
-instrument. ``bc1_shift_only``/``instrument_write`` shift registers still move on any DR
-scan, which is harmless: they reach ``tdo`` only through an open SIB, and a commit needs one.
+compares the TAP's current instruction with the network's and drives ``warptap_ijtag_select``:
+the ``select`` of every top-level SIB and mux, and the commit gate of every top-level
+always-on WRITE instrument (below). Nested slots and every other WRITE commit are gated
+through it (a SIB's ``nested_active``/``nested_select`` and a mux's ``arm_active``/
+``arm_select`` all AND in its own ``select``). Without it, a DR scan under ``IDCODE`` (loaded
+by every reset) or ``BYPASS`` (a board chain passing through) shifted, opened and committed
+the network: two all-ones scans raised every WRITE instrument.
+``bc1_shift_only``/``instrument_write`` shift registers still move on any DR scan, which is
+harmless: a commit needs the decode, and ``tap_core`` passes ``external_dr_tdo`` to ``tdo``
+only under the network's instruction. In the EXTEST mode SAMPLE/PRELOAD passes it too; the
+SIBs and muxes hold still then, so only the top-level always-on instruments after the last of
+them shift through to ``tdo``.
 
 A :class:`~warptap.icl_model.ScanMuxNode` slot instantiates ``rtl/scan_mux_cell.v`` instead,
 one FRESHLY-IMPORTED, uniquely-named module PER mux instance -- NOT the shared-import-once
@@ -64,14 +69,34 @@ existing SIB-only structural test stays unaffected); each arm's own leaf-instrum
 :func:`_insert_leaf_instrument_bits`, a deliberate duplicate of the SibNode leaf case below
 (two occurrences; keeps this new code path from touching the already real-RTL-cross-sim-proven
 SibNode one at all).
+
+An always-on instrument, a bare :class:`~warptap.icl_model.InstrumentNode` in a chain, has no
+SIB and no select bit. :func:`_insert_chain` splices its bit cells into the chain where it
+sits, also through :func:`_insert_leaf_instrument_bits`: ``warptap_aon_<name>_inst_<k>``,
+tagged ``warptap_always_on_instrument`` and ``warptap_instrument_bit`` (no
+``warptap_sib_name``). They are the same ``bc1_shift_only``/``instrument_write`` cells (and
+their ``_sync``/``_clr`` variants) as any other instrument's. A WRITE one's update latch is
+gated by the commit gate of the chain it sits in: ``warptap_ijtag_select`` at the top level,
+the enclosing SIB's ``nested_select``, or the enclosing arm's ``arm_select[k]`` (inside a SIB
+or an arm, the gate that SIB's or arm's own leaf WRITE instrument would get). A READ one
+captures ungated, like every READ cell.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Iterable, Iterator
 
 from warptap.errors import WarptapError
-from warptap.icl_model import ChainSlot, InstrumentDirection, PhysicalGraph, ScanMuxNode, SibNode
+from warptap.icl_model import (
+    ChainSlot,
+    InstrumentDirection,
+    InstrumentNode,
+    PhysicalGraph,
+    ScanMuxNode,
+    SibNode,
+    iter_instruments,
+)
 from warptap.netlist import Bit, Module, Netlist
 from warptap.tap_model import (
     DEFAULT_TDO_DRIVE,
@@ -105,13 +130,85 @@ _SCAN_MUX_CELL = "scan_mux_cell"
 DEFAULT_IR_WIDTH = 4
 DEFAULT_OPCODE_EXTEST = 0b0000
 
+# Cells insert_sib_network adds outside the chain, under fixed names.
+_TAP_CORE_CELL = "warptap_tap_core"
+_CHIP_RESET_INVERT_CELL = "warptap_chip_reset_invert"
+_CHIP_RESET_SYNC_CELL = "warptap_chip_reset_sync"
+
 
 class SibInsertError(WarptapError):
     """Raised when a :class:`~warptap.icl_model.PhysicalGraph` asks for something this
     insertion pass doesn't support -- a SIB with neither an instrument nor a nested
     sub-network, a zero-width instrument, a WRITE instrument with no ``signal_bits`` (nothing
-    for it to drive), or a ``signal_bits`` length that doesn't match the instrument's
-    ``width`` -- rather than silently emitting something structurally broken."""
+    for it to drive), a ``signal_bits`` length that doesn't match the instrument's
+    ``width``, or two parts of the network whose cells would get the same name -- rather than
+    silently emitting something structurally broken."""
+
+
+def _cell_name(slot: ChainSlot) -> str:
+    """The cell name a SIB or a mux gets; for an always-on instrument, the stem of its bit
+    cells' names (:func:`_bit_cell_name`)."""
+    if isinstance(slot, InstrumentNode):
+        return f"warptap_aon_{slot.name}"
+    if isinstance(slot, ScanMuxNode):
+        return f"warptap_mux_{slot.mux_name}"
+    return f"warptap_{slot.sib_name}"
+
+
+def _arm_stem(mux_cell: str, k: int) -> str:
+    """The stem of the bit cells' names of arm ``k``'s instrument."""
+    return f"{mux_cell}_arm{k}"
+
+
+def _bit_cell_name(stem: str, k: int) -> str:
+    return f"{stem}_inst_{k}"
+
+
+def _bit_cells(stem: str, instrument, owner: str) -> Iterator[tuple[str, str]]:
+    for k in range(instrument.width):
+        yield _bit_cell_name(stem, k), f"bit {k} of {owner}"
+
+
+def _chain_cells(chain: tuple[ChainSlot, ...]) -> Iterator[tuple[str, str]]:
+    """Each cell :func:`_insert_chain` adds for ``chain``, nested chains included, in the
+    order it adds them, with what the cell is for."""
+    for slot in chain:
+        cell = _cell_name(slot)
+        if isinstance(slot, InstrumentNode):
+            yield from _bit_cells(cell, slot, f"always-on instrument {slot.name!r}")
+        elif isinstance(slot, ScanMuxNode):
+            for k, arm in enumerate(slot.arms):
+                if arm.nested:
+                    yield from _chain_cells(arm.nested)
+                elif arm.instrument is not None:
+                    arm_desc = f"ScanMux {slot.mux_name!r} arm {k}"
+                    owner = f"instrument {arm.instrument.name!r} ({arm_desc})"
+                    yield from _bit_cells(_arm_stem(cell, k), arm.instrument, owner)
+            yield cell, f"ScanMux {slot.mux_name!r}"
+        else:
+            if slot.nested:
+                yield from _chain_cells(slot.nested)
+            elif slot.instrument is not None:
+                owner = f"instrument {slot.instrument.name!r} (SIB {slot.sib_name!r})"
+                yield from _bit_cells(cell, slot.instrument, owner)
+            yield cell, f"SIB {slot.sib_name!r}"
+
+
+def _check_cell_names(cells: Iterable[tuple[str, str]]) -> None:
+    """Raise :class:`SibInsertError` when two of ``cells`` (a name, and what the cell is for)
+    share a name. Names are built from SIB, mux and instrument names, so different ones can
+    meet: a SIB named ``aon_x`` gating an instrument and an always-on instrument ``x`` both
+    give ``warptap_aon_x_inst_0``. ``Module.add_cell`` would refuse the second cell, but only
+    with the netlist half changed, and by then ``Module.new_wire``, which never refuses a
+    name, may have given the first cell's wire names to the second's wires."""
+    owners: dict[str, str] = {}
+    for cell, owner in cells:
+        if cell in owners:
+            raise SibInsertError(
+                f"cell name {cell!r} would be used twice, for {owners[cell]} and for {owner}: "
+                "rename one of them"
+            )
+        owners[cell] = owner
 
 
 def _import_template(netlist: Netlist, module_name: str, *, yosys_command: str | None) -> Module:
@@ -192,10 +289,10 @@ def _import_tap_core(
     mod.set_module_attribute("keep", 1)
 
 
-def _check_capture_sync(instrument, owner_desc: str) -> None:
+def _check_capture_sync(instrument, gate_desc: str) -> None:
     if instrument.capture_sync and instrument.direction is InstrumentDirection.WRITE:
         raise SibInsertError(
-            f"instrument {instrument.name!r} (gated by {owner_desc}) is a WRITE instrument "
+            f"instrument {instrument.name!r} ({gate_desc}) is a WRITE instrument "
             "with capture_sync -- only a READ instrument captures from a signal"
         )
 
@@ -213,25 +310,11 @@ def _write_cell(clr_n_bits: list[Bit] | None) -> tuple[str, dict[str, str], dict
     return _INSTRUMENT_WRITE_CLR, {"clr_n": "input"}, {"clr_n": clr_n_bits}
 
 
-def _instruments(chain: tuple[ChainSlot, ...]):
-    """Every instrument of a chain, nested sub-chains and scan-mux arms included."""
-    for slot in chain:
-        if isinstance(slot, ScanMuxNode):
-            for arm in slot.arms:
-                if arm.instrument is not None:
-                    yield arm.instrument
-                yield from _instruments(arm.nested)
-        else:
-            if slot.instrument is not None:
-                yield slot.instrument
-            yield from _instruments(slot.nested)
-
-
 def _insert_leaf_instrument_bits(
     top_mod: Module,
     instrument,
     *,
-    owner_desc: str,
+    gate_desc: str,
     instance_prefix: str,
     entry_bits: list[Bit],
     select_bits: list,
@@ -245,17 +328,21 @@ def _insert_leaf_instrument_bits(
     detached_bits_by_port: dict[str, list[Bit]],
     clr_n_bits: list[Bit] | None = None,
 ) -> list[Bit]:
-    """One instrument's own chained per-bit cells (WRITE: ``instrument_write``, gated by
-    ``select_bits``; READ: ``bc1_shift_only``, ungated) between ``entry_bits`` and the
-    returned final ``so`` -- exactly the leaf-instrument wiring a plain SibNode's own leaf
-    slot needs, duplicated here (not shared) for a ScanMuxNode arm's own leaf case: two
-    occurrences, this codebase's own "rule of three" threshold, and keeping this new code
-    path fully separate from the just-inserted, real-RTL-cross-sim-proven SibNode one avoids
-    any risk of it regressing while generalizing for muxes."""
+    """One instrument's bit cells, ``<instance_prefix>_inst_<k>`` for bit ``k``, chained from
+    ``entry_bits`` with bit 0 nearest TDI; returns the last cell's ``so``. A WRITE bit is an
+    ``instrument_write`` cell (``instrument_write_clr`` with ``clr_n_bits``) whose ``select``,
+    the gate on its update latch, is ``select_bits``. A READ bit is a ``bc1_shift_only`` cell
+    (``bc1_shift_only_sync`` with ``capture_sync``) and has no select: it captures on every
+    Capture-DR. Each cell carries ``base_attributes`` plus ``warptap_instrument_bit``.
+    ``gate_desc`` says how the instrument is gated, for the error messages.
+
+    Used for a mux arm's instrument and for an always-on slot. A SIB's own instrument keeps
+    its copy of this wiring in :func:`_insert_chain`, where the last bit's ``so`` is the wire
+    named ``warptap_<sib_name>_nested_so`` rather than ``<instance_prefix>_inst_<k>_so``."""
     width = instrument.width
     if width < 1:
         raise SibInsertError(
-            f"instrument {instrument.name!r} (gated by {owner_desc}) has width {width} -- "
+            f"instrument {instrument.name!r} ({gate_desc}) has width {width} -- "
             "an instrument needs at least 1 bit"
         )
     direction = instrument.direction
@@ -263,19 +350,19 @@ def _insert_leaf_instrument_bits(
     signal_bits = instrument.signal_bits
     if signal_bits and len(signal_bits) != width:
         raise SibInsertError(
-            f"instrument {instrument.name!r} (gated by {owner_desc}) has "
+            f"instrument {instrument.name!r} ({gate_desc}) has "
             f"{len(signal_bits)} signal_bits but width {width}"
         )
     if direction is InstrumentDirection.WRITE and not signal_bits:
         raise SibInsertError(
-            f"instrument {instrument.name!r} (gated by {owner_desc}) is a WRITE instrument "
+            f"instrument {instrument.name!r} ({gate_desc}) is a WRITE instrument "
             "with no signal_bits -- nothing for it to drive"
         )
-    _check_capture_sync(instrument, owner_desc)
+    _check_capture_sync(instrument, gate_desc)
 
     prev_inst_so: list[Bit] = entry_bits
     for k in range(width):
-        inst_instance = f"{instance_prefix}_inst_{k}"
+        inst_instance = _bit_cell_name(instance_prefix, k)
         inst_so_bits = top_mod.new_wire(1, name=f"{inst_instance}_so")
         common_connections = {
             "si": prev_inst_so, "so": inst_so_bits,
@@ -336,6 +423,7 @@ def _insert_chain(
     *,
     entry_bits: list[Bit],
     select_bits: list,
+    commit_bits: list,
     tck_bits: list[Bit],
     trst_n_bits: list[Bit],
     capture_dr_bits: list[Bit],
@@ -346,23 +434,64 @@ def _insert_chain(
     yosys_command: str | None,
     clr_n_bits: list[Bit] | None = None,
 ) -> list[Bit]:
-    """One level of a chain: each slot becomes one ``sib_cell`` instance, its ``select``
-    wired to ``select_bits`` (the TAP's decode of the network's instruction for a top-level
-    chain; a parent SIB's own ``nested_active`` output for a nested one -- see the hierarchy
-    case below for why not ``nested_select``, the signal ``instrument_write.v``'s WRITE
-    instruments consume; confirmed sound against real RTL,
-    ``tests/test_sib_cell_nested_cross_sim.py``). A leaf
-    slot gets its instrument's own chained bit cells wired between the SIB's
-    ``nested_si``/``nested_so``, exactly as before; a hierarchy slot (``slot.nested``
-    populated) recurses instead, with its own ``nested_si``/``nested_active`` becoming the
-    recursive call's ``entry_bits``/``select_bits`` and its returned final ``so`` becoming
-    this slot's own ``nested_so``.
-    Returns the chain's own final ``so`` bits, threaded as the next slot's (or the caller's)
-    ``entry_bits``."""
+    """One level of a chain, TDI side first, from ``entry_bits``. Returns the chain's last
+    ``so``, which the caller threads on: the next slot's ``entry_bits``, a SIB's
+    ``nested_so``, an arm's ``arm_so`` bit, or ``tap_core``'s ``external_dr_tdo``.
+
+    Two gates come with the chain. ``select_bits`` is the ``select`` of every SIB and mux in
+    it. That input enables their whole always-block, so it must hold for as long as the chain
+    is in the scan path: the TAP's decode of the network's instruction
+    (``warptap_ijtag_select``) for the top-level chain, the SIB's ``nested_active`` for a
+    SIB's nested chain, ``arm_active[k]`` for arm k's (the comments at the two recursive calls
+    say why not ``nested_select``/``arm_select[k]``; real RTL agrees,
+    ``tests/test_sib_cell_nested_cross_sim.py``). ``commit_bits`` is the ``select`` of every
+    always-on WRITE cell in it, which gates only that cell's update latch: the decode again
+    for the top-level chain, the SIB's ``nested_select`` for its nested chain,
+    ``arm_select[k]`` for arm k's. The last two are true only across an Update-DR that leaves
+    the chain in the scan path, so the edge that opens or closes the SIB, or selects or leaves
+    the arm, commits nothing. That is the gate a leaf WRITE instrument of the same SIB or arm
+    gets.
+
+    Each slot becomes:
+
+    - a SIB: one ``sib_cell``, ``warptap_<sib_name>``, whose ``select`` is ``select_bits``. A
+      leaf SIB's instrument bits, ``warptap_<sib_name>_inst_<k>``, sit between its
+      ``nested_si`` and ``nested_so``, WRITE bits gated by its ``nested_select``. A hierarchy
+      SIB recurses with its ``nested_si``, ``nested_active`` and ``nested_select`` as the
+      nested chain's ``entry_bits``, ``select_bits`` and ``commit_bits``, and the returned
+      ``so`` as its ``nested_so``.
+    - a mux: one specialized ``scan_mux_cell``, ``warptap_mux_<mux_name>``, whose ``select``
+      is ``select_bits``. Arm k is wired the same way through ``nested_si``,
+      ``arm_active[k]``, ``arm_select[k]`` and ``arm_so[k]``; a leaf arm's instrument bits
+      are ``warptap_mux_<mux_name>_arm<k>_inst_<j>``.
+    - an always-on instrument (a bare InstrumentNode): its bit cells alone, spliced into the
+      chain where it sits, ``warptap_aon_<name>_inst_<k>``, tagged
+      ``warptap_always_on_instrument``. There is no ``sib_cell`` and no select bit; its WRITE
+      bits are gated by ``commit_bits``.
+
+    READ bits have no select wherever they sit: they capture on every Capture-DR."""
     prev_so = entry_bits
     for slot in chain:
+        if isinstance(slot, InstrumentNode):
+            # Always on: the bit cells sit in this chain itself, with no sib_cell and so no
+            # select bit. A WRITE cell's update latch commits on this chain's commit gate.
+            prev_so = _insert_leaf_instrument_bits(
+                top_mod, slot,
+                gate_desc="always on",
+                instance_prefix=_cell_name(slot),
+                entry_bits=prev_so, select_bits=commit_bits,
+                base_attributes={"warptap_always_on_instrument": slot.name},
+                tck_bits=tck_bits, trst_n_bits=trst_n_bits,
+                capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits,
+                update_dr_bits=update_dr_bits,
+                port_bits_by_name=port_bits_by_name,
+                detached_bits_by_port=detached_bits_by_port,
+                clr_n_bits=clr_n_bits,
+            )
+            continue
+
         if isinstance(slot, ScanMuxNode):
-            mux_instance = f"warptap_mux_{slot.mux_name}"
+            mux_instance = _cell_name(slot)
             n_arms = len(slot.arms)
 
             # Pass 1: validate every arm and compute the packed ARM_VALUES this specific mux
@@ -411,6 +540,7 @@ def _insert_chain(
                     arm_final_so = _insert_chain(
                         netlist, top_mod, arm.nested,
                         entry_bits=nested_si_bits, select_bits=arm_active_bits[k : k + 1],
+                        commit_bits=arm_select_bits[k : k + 1],
                         tck_bits=tck_bits, trst_n_bits=trst_n_bits,
                         capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits,
                         update_dr_bits=update_dr_bits,
@@ -426,8 +556,8 @@ def _insert_chain(
                     # documented on sib_cell.v's own nested_select output.
                     arm_final_so = _insert_leaf_instrument_bits(
                         top_mod, arm.instrument,
-                        owner_desc=arm_owner_desc,
-                        instance_prefix=f"{mux_instance}_arm{k}",
+                        gate_desc=f"gated by {arm_owner_desc}",
+                        instance_prefix=_arm_stem(mux_instance, k),
                         entry_bits=nested_si_bits, select_bits=arm_select_bits[k : k + 1],
                         base_attributes={"warptap_mux_name": slot.mux_name, "warptap_arm_index": k},
                         tck_bits=tck_bits, trst_n_bits=trst_n_bits,
@@ -481,7 +611,7 @@ def _insert_chain(
                 "exactly one of the two is allowed, never both"
             )
 
-        sib_instance = f"warptap_{slot.sib_name}"
+        sib_instance = _cell_name(slot)
         sib_so_bits = top_mod.new_wire(1, name=f"{sib_instance}_so")
         nested_si_bits = top_mod.new_wire(1, name=f"{sib_instance}_nested_si")
         nested_select_bits = top_mod.new_wire(1, name=f"{sib_instance}_nested_select")
@@ -497,6 +627,7 @@ def _insert_chain(
             nested_so_bits = _insert_chain(
                 netlist, top_mod, slot.nested,
                 entry_bits=nested_si_bits, select_bits=nested_active_bits,
+                commit_bits=nested_select_bits,
                 tck_bits=tck_bits, trst_n_bits=trst_n_bits,
                 capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits,
                 update_dr_bits=update_dr_bits,
@@ -524,12 +655,12 @@ def _insert_chain(
                     f"instrument {slot.instrument.name!r} (gated by {slot.sib_name!r}) is a "
                     "WRITE instrument with no signal_bits -- nothing for it to drive"
                 )
-            _check_capture_sync(slot.instrument, repr(slot.sib_name))
+            _check_capture_sync(slot.instrument, f"gated by {slot.sib_name!r}")
 
             nested_so_bits = top_mod.new_wire(1, name=f"{sib_instance}_nested_so")
             prev_inst_so: list[Bit] = nested_si_bits
             for k in range(width):
-                inst_instance = f"{sib_instance}_inst_{k}"
+                inst_instance = _bit_cell_name(sib_instance, k)
                 is_last = k == width - 1
                 inst_so_bits = (
                     nested_so_bits if is_last else top_mod.new_wire(1, name=f"{inst_instance}_so")
@@ -649,10 +780,13 @@ def insert_sib_network(
     tree was built (Stage 10's ``icl_emit.to_icl()`` renders that tree's root name as the
     emitted ICL file's real module name) -- nothing here enforces that the two agree.
 
-    Each slot in ``graph.chain`` (and, recursively, in any nested sub-chain -- see
-    :func:`_insert_chain`) becomes one ``sib_cell`` instance plus, for a leaf slot,
+    Each SIB in ``graph.chain`` (and, recursively, in any nested sub-chain -- see
+    :func:`_insert_chain`) becomes one ``sib_cell`` instance plus, for a leaf SIB,
     ``slot.instrument.width`` chained instrument-bit cells wired between the SIB's
-    ``nested_si``/``nested_so`` (implementation_plan.md §7 Stage 9): a READ instrument gets
+    ``nested_si``/``nested_so`` (implementation_plan.md §7 Stage 9). A mux becomes a
+    ``scan_mux_cell`` (see this module's docstring), and an always-on instrument (a bare
+    :class:`~warptap.icl_model.InstrumentNode` in a chain) only its own bit cells, in the chain
+    where it sits. Whatever gates them, a READ instrument gets
     ``bc1_shift_only`` cells, each ``pi`` either tied to one bit of the fixed
     ``capture_value`` stub (no ``signal_bits``) or fanned out from one real host port bit
     (``signal_bits`` given) -- ``bc1_shift_only_sync`` instead, a two-TCK-flop synchronizer
@@ -667,13 +801,30 @@ def insert_sib_network(
     ``iApply``'s phase-1 retargeting shift (which walks every instrument cell's
     ``capture_dr``/``shift_dr``/``update_dr`` unconditionally, matching every other cell)
     would commit garbage into this instrument's real host signal, including while
-    retargeting *away* from it. Every top-level slot's ``select`` is the TAP's decode of the
-    network's instruction (IJTAG_ACCESS, or EXTEST, see below), so none of this moves under any
-    other instruction (see this module's docstring). Mutates
+    retargeting *away* from it. A mux arm's WRITE cells are gated the same way, by the mux's
+    ``arm_select[k]``. An always-on WRITE instrument has no SIB of its own: its cells'
+    ``select`` is the commit gate of the chain it sits in, the decode of the network's
+    instruction at the top level, the enclosing SIB's ``nested_select``, or the enclosing
+    arm's ``arm_select[k]``. It therefore commits on every Update-DR that leaves its segment in
+    the scan path (at the top level, every Update-DR of a scan under the network's
+    instruction), whichever instrument the scan is for: a scan meant for another instrument has
+    to shift its value back in (``sib_layout.compose_bits``'s ``held``). Every top-level
+    SIB's and mux's ``select`` is the TAP's decode of the network's instruction (IJTAG_ACCESS,
+    or EXTEST, see below), so no SIB, mux or update latch changes under any other instruction
+    (see this module's docstring). Mutates
     ``netlist`` in place and returns ``None`` -- matching ``insert_bsr()``'s convention; the
     caller already has the :class:`~warptap.icl_model.ModuleInstance` tree from
     ``build_sib_plan`` for dotted-address resolution, since instrument naming (unlike Yosys
     cell instance naming) is decided entirely at planning time, not here.
+
+    Cell names come from the graph's names: ``warptap_<sib_name>`` for a SIB,
+    ``warptap_mux_<mux_name>`` for a mux, ``warptap_<sib_name>_inst_<k>`` and
+    ``warptap_mux_<mux_name>_arm<k>_inst_<j>`` for the bits of a SIB's and an arm's
+    instrument, ``warptap_aon_<name>_inst_<k>`` for an always-on instrument's. When two of them,
+    or one of them and a cell with a fixed name such as ``warptap_tap_core``, would be the same
+    (a SIB named ``aon_x`` gating an instrument and an always-on instrument ``x``; a SIB named
+    ``mux_a`` and a mux ``a``), :class:`SibInsertError` names both before the netlist is
+    touched.
 
     ``ir_width`` and ``opcode_extest`` must be ``rtl/tap_core.v``'s own, 4 and ``0b0000``:
     this function never changes them on the imported TAP, so any other value raises
@@ -729,6 +880,24 @@ def insert_sib_network(
             raise SibInsertError(
                 f"chip_reset {chip_reset!r} is not a single-bit input of {top!r}"
             )
+    if ijtag_access_opcode is None:
+        decode_name, network_opcode = "warptap_ijtag_extest_decode", opcode_extest
+    else:
+        decode_name, network_opcode = "warptap_ijtag_access_decode", ijtag_access_opcode
+    # The name of every cell added below, in the order they are added, checked before any is.
+    reset_cells: list[tuple[str, str]] = []
+    if chip_reset is not None:
+        if not chip_reset_active_low:
+            reset_cells.append((_CHIP_RESET_INVERT_CELL, "the chip reset inverter"))
+        reset_cells.append((_CHIP_RESET_SYNC_CELL, "the chip reset synchronizer"))
+    _check_cell_names(
+        [
+            (decode_name, "the network's instruction decode"),
+            *reset_cells,
+            *_chain_cells(graph.chain),
+            (_TAP_CORE_CELL, "the TAP controller"),
+        ]
+    )
     # Snapshot before any detach_port() calls below -- mirrors bsr_insert.py's own
     # "read top_mod.ports() before mutating any of them" precaution. A READ instrument
     # bound to a host port taps these bit ids directly (no detach needed, since observing
@@ -746,7 +915,7 @@ def insert_sib_network(
     _import_template(netlist, _SIB_CELL, yosys_command=yosys_command)
     _import_template(netlist, _INSTRUMENT_WRITE, yosys_command=yosys_command)
     # Only on request, so a network without capture_sync comes out exactly as before.
-    if any(instrument.capture_sync for instrument in _instruments(graph.chain)):
+    if any(instrument.capture_sync for instrument in iter_instruments(graph.chain)):
         _import_template(netlist, _BC1_SHIFT_ONLY_SYNC, yosys_command=yosys_command)
     if chip_reset is not None:
         _import_template(netlist, _INSTRUMENT_WRITE_CLR, yosys_command=yosys_command)
@@ -776,10 +945,6 @@ def insert_sib_network(
     # only while that is the current instruction (bsr_insert.py's extest_mode decode, same cell
     # shape).
     ijtag_select_bits = top_mod.new_wire(1, name="warptap_ijtag_select")
-    if ijtag_access_opcode is None:
-        decode_name, network_opcode = "warptap_ijtag_extest_decode", opcode_extest
-    else:
-        decode_name, network_opcode = "warptap_ijtag_access_decode", ijtag_access_opcode
     opcode_bits: list[Bit] = [str((network_opcode >> i) & 1) for i in range(ir_width)]
     top_mod.add_cell(
         decode_name,
@@ -798,7 +963,7 @@ def insert_sib_network(
         if not chip_reset_active_low:
             inverted = top_mod.new_wire(1, name="warptap_chip_reset_n")
             top_mod.add_cell(
-                "warptap_chip_reset_invert",
+                _CHIP_RESET_INVERT_CELL,
                 "$not",
                 parameters={"A_SIGNED": 0, "A_WIDTH": 1, "Y_WIDTH": 1},
                 port_directions={"A": "input", "Y": "output"},
@@ -807,7 +972,7 @@ def insert_sib_network(
             chip_rst_n_bits = inverted
         clr_n_bits = top_mod.new_wire(1, name="warptap_chip_reset_clr_n")
         top_mod.add_cell(
-            "warptap_chip_reset_sync",
+            _CHIP_RESET_SYNC_CELL,
             _TCK_RESET_SYNC,
             port_directions={
                 "tck": "input", "trst_n": "input", "chip_rst_n": "input", "clr_n": "output",
@@ -817,11 +982,11 @@ def insert_sib_network(
                 "chip_rst_n": chip_rst_n_bits, "clr_n": clr_n_bits,
             },
         )
-        top_mod.set_keep(cell_name="warptap_chip_reset_sync")
+        top_mod.set_keep(cell_name=_CHIP_RESET_SYNC_CELL)
 
     prev_so = _insert_chain(
         netlist, top_mod, graph.chain,
-        entry_bits=tdi_bits, select_bits=ijtag_select_bits,
+        entry_bits=tdi_bits, select_bits=ijtag_select_bits, commit_bits=ijtag_select_bits,
         tck_bits=tck_bits, trst_n_bits=trst_n_bits,
         capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits, update_dr_bits=update_dr_bits,
         port_bits_by_name=port_bits_by_name, detached_bits_by_port=detached_bits_by_port,
@@ -830,7 +995,7 @@ def insert_sib_network(
     )
 
     top_mod.add_cell(
-        "warptap_tap_core",
+        _TAP_CORE_CELL,
         _TAP_CORE,
         port_directions={
             "tck": "input", "tms": "input", "tdi": "input", "trst_n": "input",
@@ -848,4 +1013,4 @@ def insert_sib_network(
             "external_dr_tdo": prev_so,
         },
     )
-    top_mod.set_keep(cell_name="warptap_tap_core")
+    top_mod.set_keep(cell_name=_TAP_CORE_CELL)

@@ -23,13 +23,16 @@ from icl_reimport import reimport  # noqa: E402
 
 from warptap import _vendor  # noqa: E402
 from warptap.icl_import import IclImportError, import_icl  # noqa: E402
-from warptap.icl_model import ScanMuxNode  # noqa: E402
+from warptap.icl_model import InstrumentNode, ScanMuxNode  # noqa: E402
 
 
 def shape(chain, depth: int = 1) -> dict:
-    """What a chain holds: its SIBs, ScanMuxes and instruments, their register bits (a SIB's
-    one, a ScanMux's select register, an instrument's width), and how deep slots nest."""
-    totals = {"sibs": 0, "scan_muxes": 0, "instruments": 0, "bits": 0, "depth": depth if chain else 0}
+    """What a chain holds: its SIBs, ScanMuxes and instruments (and how many of those are
+    always on), their register bits (a SIB's one, a ScanMux's select register, an instrument's
+    width), and how deep SIB and ScanMux slots nest. Always-on instruments are not slots that
+    nest: a SIB whose segment holds only them is as deep as one gating a single instrument."""
+    totals = {"sibs": 0, "scan_muxes": 0, "instruments": 0, "always_on": 0, "bits": 0, "depth": 0}
+    counts = ("sibs", "scan_muxes", "instruments", "always_on", "bits")
 
     def add(nested, instrument):
         if instrument is not None:
@@ -37,11 +40,17 @@ def shape(chain, depth: int = 1) -> dict:
             totals["bits"] += instrument.width
         if nested:
             inner = shape(nested, depth + 1)
-            for key in ("sibs", "scan_muxes", "instruments", "bits"):
+            for key in counts:
                 totals[key] += inner[key]
             totals["depth"] = max(totals["depth"], inner["depth"])
 
     for slot in chain:
+        if isinstance(slot, InstrumentNode):
+            totals["instruments"] += 1
+            totals["always_on"] += 1
+            totals["bits"] += slot.width
+            continue
+        totals["depth"] = max(totals["depth"], depth)
         if isinstance(slot, ScanMuxNode):
             totals["scan_muxes"] += 1
             totals["bits"] += slot.select_width
@@ -70,8 +79,14 @@ def inventory(instance, classes) -> dict:
     return totals
 
 
+def _name(slot) -> str:
+    if isinstance(slot, InstrumentNode):  # an always-on slot
+        return slot.name
+    return slot.mux_name if isinstance(slot, ScanMuxNode) else slot.sib_name
+
+
 def _names(chain) -> list:
-    return [slot.mux_name if isinstance(slot, ScanMuxNode) else slot.sib_name for slot in chain]
+    return [_name(slot) for slot in chain]
 
 
 def main() -> None:

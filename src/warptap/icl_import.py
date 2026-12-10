@@ -21,8 +21,13 @@ recognizes:
   register (which may sit in another instance, as in an SCB), one select value per arm. Arms
   that hold nothing are bypass, as unclaimed values are in
   :class:`~warptap.icl_model.ScanMuxNode`;
-* in a SIB's segment or a ScanMux arm: exactly one scan register (an instrument), or a chain
-  of further SIBs and ScanMux slots.
+* an **instrument**: any other scan register. Alone in a SIB's segment or a ScanMux arm, it is
+  that SIB's or arm's ``instrument``. Anywhere else (in the top module's chain, or in a segment
+  or arm beside SIBs, ScanMux slots or other registers) it is an **always-on** slot of its
+  chain, a bare :class:`~warptap.icl_model.InstrumentNode`: on the scan path whenever its
+  segment is, with no select bit of its own;
+* in a SIB's segment or a ScanMux arm, anything else is a nested chain of these elements, to
+  any depth.
 
 Names are instance paths joined with ``__`` (``m1.sib2`` becomes ``m1__sib2``); a top-level
 instance named with one of warptap's prefixes (:data:`~warptap.icl_emit.SIB_INSTANCE_PREFIX`,
@@ -33,14 +38,13 @@ whichever way it is declared (``[0:w-1]`` or ``[w-1:0]``): the path must leave i
 declared bit. The result is checked with :func:`~warptap.icl_model.validate_physical_graph`.
 
 Everything else is rejected with an :class:`IclImportError` whose message starts with one of
-:data:`REJECTION_REASONS`, naming the construct: a scan register outside any SIB or ScanMux (an
-always-on register: the model has no slot for one), several registers in series in one segment,
-a SIB whose register comes before its mux (SIB_mux_post), a SIB that opens on 0, a ScanMux
-selected by part of a register, by a register that isn't right after it, or by something that
-isn't a scan register (an IR decode, the TAP, a port, logic), an arm selected by several
-values, a path that isn't a tree, or ICL the parser rejects. ``tests/test_icl_import_itc16.py``
-runs every network of the ITC'16 IJTAG benchmark set through this, and
-``tests/test_icl_import_external_fixtures.py`` the vendored parser's own fixtures.
+:data:`REJECTION_REASONS`, naming the construct: a SIB whose register comes before its mux
+(SIB_mux_post), a SIB that opens on 0, a ScanMux selected by part of a register, by a register
+that isn't right after it, or by something that isn't a scan register (an IR decode, the TAP, a
+port, logic), an arm selected by several values, a path that isn't a tree, or ICL the parser
+rejects. ``tests/test_icl_import_itc16.py`` runs every network of the ITC'16 IJTAG benchmark
+set through this, and ``tests/test_icl_import_external_fixtures.py`` the vendored parser's own
+fixtures.
 
 **Direction is detected structurally, not by name**: an instrument whose wrapper instance
 holds a ``DataRegister`` anywhere inside it (with no wrapper: whose own module holds one) is
@@ -153,6 +157,7 @@ from warptap.icl_model import (
     ScanArm,
     ScanMuxNode,
     SibNode,
+    iter_instruments,
     validate_physical_graph,
 )
 
@@ -172,8 +177,6 @@ UNSUPPORTED_SCAN_ELEMENT = (
     "a scan path through something other than scan registers, ScanMuxes and scan ports"
 )
 PARTIAL_REGISTER = "a scan path that leaves a scan register before its last bit"
-REGISTER_OUTSIDE_SLOT = "a scan register outside any SIB or ScanMux"
-REGISTERS_IN_SERIES = "more than one scan register in one SIB segment or ScanMux arm"
 SIB_REGISTER_BEFORE_MUX = "a SIB whose register comes before its ScanMux (SIB_mux_post)"
 SIB_OPENS_ON_ZERO = "a SIB that opens on 0"
 FOREIGN_SELECT = "a ScanMux selected by a register that is not its own select register"
@@ -184,9 +187,9 @@ NOT_A_TREE = "a scan path that is not a tree"
 NOT_ELABORATED = "an ICL construct the vendored parser doesn't elaborate"
 
 REJECTION_REASONS = (
-    INVALID_ICL, NO_SCAN_PATH, UNSUPPORTED_SCAN_ELEMENT, PARTIAL_REGISTER, REGISTER_OUTSIDE_SLOT,
-    REGISTERS_IN_SERIES, SIB_REGISTER_BEFORE_MUX, SIB_OPENS_ON_ZERO, FOREIGN_SELECT,
-    NON_REGISTER_SELECT, MULTI_VALUE_ARM, TOO_FEW_ARMS, NOT_A_TREE, NOT_ELABORATED,
+    INVALID_ICL, NO_SCAN_PATH, UNSUPPORTED_SCAN_ELEMENT, PARTIAL_REGISTER,
+    SIB_REGISTER_BEFORE_MUX, SIB_OPENS_ON_ZERO, FOREIGN_SELECT, NON_REGISTER_SELECT,
+    MULTI_VALUE_ARM, TOO_FEW_ARMS, NOT_A_TREE, NOT_ELABORATED,
 )
 """Every reason :func:`import_icl` rejects a network for, the start of each such message."""
 
@@ -596,26 +599,24 @@ class _Builder:
             return True
         return any(self._has_data_register(i) for i in instance.get_icl_item_type(self.c.instance))
 
-    def chain(self, elements, where: str) -> tuple:
+    def chain(self, elements) -> tuple:
+        """The chain slots for ``elements``: a SIB or ScanMux slot for each slot, an always-on
+        instrument for each scan register."""
         slots = []
         for element, out_ports in elements:
             if isinstance(element, _Register):
-                raise IclImportError(
-                    f"{REGISTER_OUTSIDE_SLOT}: {element.register.get_name_with_hier()!r} sits "
-                    f"{where}"
-                )
-            slots.append(self.slot(element, out_ports))
+                slots.append(self.instrument((element, out_ports)))
+            else:
+                slots.append(self.slot(element, out_ports))
         return tuple(slots)
 
-    def _gated(self, content, owner: str):
-        registers = [e for e, _ in content if isinstance(e, _Register)]
-        if len(content) == 1 and registers:
+    def _gated(self, content):
+        """``(instrument, nested)`` for what a SIB's segment or a ScanMux arm holds: a scan
+        register alone is the instrument; anything else is a nested chain, its registers
+        always-on slots."""
+        if len(content) == 1 and isinstance(content[0][0], _Register):
             return self.instrument(content[0]), ()
-        if registers:
-            names = ", ".join(repr(e.register.get_name_with_hier()) for e in registers)
-            reason = REGISTERS_IN_SERIES if len(registers) == len(content) else REGISTER_OUTSIDE_SLOT
-            raise IclImportError(f"{reason}: {names} in {owner}")
-        return None, self.chain(content, f"in {owner}")
+        return None, self.chain(content)
 
     def slot(self, slot: _Slot, out_ports):
         self._claim(slot.register)
@@ -624,12 +625,12 @@ class _Builder:
         if slot.is_sib:
             name = self._name(wrapper, slot.register, SIB_INSTANCE_PREFIX)
             ((_, content),) = slot.arms
-            instrument, nested = self._gated(content, f"SIB {name!r}")
+            instrument, nested = self._gated(content)
             return SibNode(sib_name=name, instrument=instrument, nested=nested)
         name = self._name(wrapper, slot.mux, SCAN_MUX_MODULE_PREFIX)
         arms = []
         for value, content in slot.arms:
-            instrument, nested = self._gated(content, f"ScanMux {name!r} arm {value}")
+            instrument, nested = self._gated(content)
             arms.append(ScanArm(values=(value,), instrument=instrument, nested=nested))
         return ScanMuxNode(
             mux_name=name, select_width=slot.register.get_vector_size(), arms=tuple(arms)
@@ -655,27 +656,6 @@ class _Builder:
         )
         self.instruments.append(node)
         return node
-
-
-def _collect_instrument_children(chain) -> List[ModuleInstance]:
-    """Recursively walk a chain (and any nested sub-chains, including inside a
-    :class:`~warptap.icl_model.ScanMuxNode`'s own arms) collecting each leaf instrument as a
-    flat :class:`~warptap.icl_model.ModuleInstance` sibling -- mirrors
-    :mod:`warptap.sib_plan`'s own flat ``ModuleInstance`` tree regardless of SIB-nesting depth,
-    the direction ``icl_emit.py``'s own ``_collect_instruments`` walks."""
-    children: List[ModuleInstance] = []
-    for node in chain:
-        if isinstance(node, ScanMuxNode):
-            for arm in node.arms:
-                if arm.nested:
-                    children.extend(_collect_instrument_children(arm.nested))
-                else:
-                    children.append(ModuleInstance(name=arm.instrument.name))
-        elif node.nested:
-            children.extend(_collect_instrument_children(node.nested))
-        else:
-            children.append(ModuleInstance(name=node.instrument.name))
-    return children
 
 
 def _construct_ijtag(icl_parser_module, top_module: str, icl_paths: List[Path]):
@@ -795,7 +775,7 @@ def import_icl(
     try:
         path = _ScanPath(ijtag.icl_instance, _Classes.of(icl_parser_module))
         builder = _Builder(path)
-        chain = builder.chain(path.network(), "in the top module's chain")
+        chain = builder.chain(path.network())
     except ValueError as exc:  # a name the parser can't resolve
         raise IclImportError(f"{INVALID_ICL}: {exc}") from exc
     finally:
@@ -805,9 +785,10 @@ def import_icl(
         validate_physical_graph(graph)
     except ICLModelError as exc:
         raise IclImportError(f"the imported network breaks warptap's model: {exc}") from exc
+    # One flat child per instrument, whatever its depth, as sib_plan builds the tree.
     root = ModuleInstance(
         name=top_module.rpartition("::")[2],
-        children=tuple(_collect_instrument_children(chain)),
+        children=tuple(ModuleInstance(name=ins.name) for ins in iter_instruments(chain)),
     )
     return graph, root
 

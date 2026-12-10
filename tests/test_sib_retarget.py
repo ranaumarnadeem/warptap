@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from warptap.icl_model import InstrumentNode, PhysicalGraph, ScanArm, ScanMuxNode, SibNode
+from warptap.sib_layout import compose_bits
 from warptap.sib_retarget import (
     PathStep,
     SibRetargetError,
@@ -284,6 +285,92 @@ def test_stage_open_sequence_mux_ancestor_matching_by_name_but_not_value_is_not_
     assert stage_open_sequence(graph, {"mux_a": 2}, currently_open={"mux_a": 1}) == [
         {"mux_a": 2},
     ]
+
+
+def test_open_path_to_a_top_level_always_on_instrument_is_empty():
+    """An always-on instrument has no select step of its own: its path is its ancestors,
+    and a top-level one has none."""
+    graph = PhysicalGraph(chain=(_instrument("aon"), SibNode("sib_a", _instrument("a"))))
+    assert open_path_to(graph, "aon") == ()
+    assert open_path_to(graph, "a") == (PathStep("sib_a", 1),)
+
+
+def test_open_path_to_always_on_in_series_behind_a_sib_is_that_sib():
+    graph = PhysicalGraph(chain=(
+        SibNode("sib_h", None, nested=(
+            _instrument("first"),
+            _instrument("second"),
+            SibNode("sib_x", _instrument("x")),
+        )),
+    ))
+    assert open_path_to(graph, "first") == (PathStep("sib_h", 1),)
+    assert open_path_to(graph, "second") == (PathStep("sib_h", 1),)
+    assert open_path_to(graph, "x") == (PathStep("sib_h", 1), PathStep("sib_x", 1))
+
+
+def test_open_path_to_always_on_in_a_mux_arm_ends_with_that_arm():
+    mux = ScanMuxNode("mux_a", select_width=2, arms=(
+        _leaf_arm(1, "b"),
+        ScanArm(values=(2,), nested=(_instrument("arm_aon"), SibNode("sib_y", _instrument("y")))),
+    ))
+    graph = PhysicalGraph(chain=(SibNode("sib_outer", None, nested=(mux,)),))
+    assert open_path_to(graph, "arm_aon") == (PathStep("sib_outer", 1), PathStep("mux_a", 2))
+    assert open_path_to(graph, "y") == (
+        PathStep("sib_outer", 1), PathStep("mux_a", 2), PathStep("sib_y", 1),
+    )
+
+
+def _graph_with_always_on_everywhere() -> PhysicalGraph:
+    return PhysicalGraph(chain=(
+        _instrument("head"),
+        SibNode("sib_h", None, nested=(_instrument("mid"), SibNode("sib_x", _instrument("x")))),
+        ScanMuxNode("mux_a", select_width=2, arms=(
+            ScanArm(values=(1,), nested=(_instrument("arm_aon"), SibNode("sib_z", _instrument("z")))),
+            _leaf_arm(2, "w"),
+        )),
+        _instrument("tail"),
+    ))
+
+
+def test_retargeting_walks_past_always_on_slots_anywhere_in_the_tree():
+    """The walks used to read sib_name off every slot, so one always-on slot anywhere in the
+    graph broke retargeting to every instrument in it."""
+    graph = _graph_with_always_on_everywhere()
+    assert open_path_to(graph, "z") == (PathStep("mux_a", 1), PathStep("sib_z", 1))
+    assert open_path_to(graph, "w") == (PathStep("mux_a", 2),)
+    assert open_path_to(graph, "tail") == ()
+    assert path_to_sib_name(graph, "sib_z") == (PathStep("mux_a", 1), PathStep("sib_z", 1))
+    assert path_to_sib_name(graph, "mux_a", target_value=2) == (PathStep("mux_a", 2),)
+    assert stage_open_sequence(graph, {"sib_x": 1}) == [{"sib_h": 1}, {"sib_h": 1, "sib_x": 1}]
+    assert stage_open_sequence(graph, {"sib_z": 1}) == [{"mux_a": 1}, {"mux_a": 1, "sib_z": 1}]
+
+
+def test_path_to_sib_name_does_not_resolve_an_always_on_instrument():
+    """Slot names and instrument names are separate namespaces; an always-on slot has no
+    slot name."""
+    graph = _graph_with_always_on_everywhere()
+    with pytest.raises(SibRetargetError, match="head"):
+        path_to_sib_name(graph, "head")
+
+
+def test_opening_an_always_on_targets_path_puts_it_in_the_scan_path():
+    """After the rounds stage_open_sequence gives for the path, compose_bits places the
+    target's payload: its content is live."""
+    graph = _graph_with_always_on_everywhere()
+    for name in ("head", "mid", "arm_aon", "tail"):
+        target_open = {step.name: step.value for step in open_path_to(graph, name)}
+        opened = stage_open_sequence(graph, target_open)[-1]
+        with_payload = compose_bits(graph, opened, opened, target_instrument=name, payload_value=1)
+        assert sum(with_payload) == sum(compose_bits(graph, opened, opened)) + 1
+
+
+def test_stage_open_sequence_for_a_top_level_always_on_target_is_one_all_closed_round():
+    """Its empty path gives an empty target_open, and the empty target keeps its single
+    all-closed round (tap_integrity's network_closed probe relies on it)."""
+    graph = _graph_with_always_on_everywhere()
+    target_open = {step.name: step.value for step in open_path_to(graph, "head")}
+    assert stage_open_sequence(graph, target_open) == [{}]
+    assert stage_open_sequence(graph, target_open, currently_open={"sib_h": 1}) == [{}]
 
 
 def test_stage_open_sequence_leftover_state_when_fully_satisfied_target_names_only_an_outer_node():

@@ -60,8 +60,15 @@ separate, lower-level concern than what a network-topology description language 
 ``Instance <name> Of <ModuleType> { InputPort SI = <prevInstance>.SO; ... }`` statements, each
 SIB's ``SI`` explicitly bound to the previous slot's ``SO`` (or the top module's own ``TDI``
 for the first slot) -- mirrors :mod:`warptap.sib_insert`'s own ``prev_so`` threading exactly.
-Inside a SIB's or a ScanMux's segment that always holds. At the top level it holds only without
-an AccessLink; with one, the AccessLink's list connects the top-level slots instead (below).
+An always-on instrument (an :class:`~warptap.icl_model.InstrumentNode` placed directly in a
+chain, with no SIB) is a slot in the same threading: one ``Instance warptap_instr_<name> Of
+warptap_instr_<name> { InputPort SI = <prev>; }`` where it sits, ``SI`` bound to the previous
+slot's ``SO``, the enclosing SIB's or ScanMux's ``toSI``, or ``TDI``, and its ``SO`` taken by
+the next slot's ``SI``, the enclosing ``fromSO``/``fromArmK``, or ``TDO``. Its module has no
+select port and the chain gives it no select bit, so the register is on the scan path whenever
+its segment is. Inside a SIB's or a ScanMux's segment that threading always holds. At the top
+level it holds only without an AccessLink; with one, the AccessLink's list connects the
+top-level slots instead (below).
 
 **``AccessLink ... Of STD_1149_1_2001`` binds the SIB chain to the real TAP.** Its shape is
 ``AccessLink <name> Of STD_1149_1_2001 { BSDLEntity <entity>; <INSTRUCTION> { ScanInterface {
@@ -91,10 +98,11 @@ an instruction of that name.) By default (``ijtag_access=True``), for a TAP inse
 instead (:data:`warptap.bsdl_emit.IJTAG_ACCESS_BSDL_INSTRUCTION`), the instruction the BSDL
 written with the same opcode declares; there, EXTEST and SAMPLE/PRELOAD select BYPASS.
 
-**The ``ScanInterface`` list names every top-level slot's ``client`` interface, TDI side first,
-and the top module then has no TAP ports and no top-level ``SI`` bindings: the AccessLink stands
-for the TAP and makes those connections.** Every published example that lists more than one
-element has this shape: the standard's Annex E.30 as transcribed in the IJTAG benchmark set
+**The ``ScanInterface`` list names every top-level slot, TDI side first (a SIB or ScanMux by
+its ``client`` interface, an always-on instrument by its bare instance name), and the top module
+then has no TAP ports and no top-level ``SI`` bindings: the AccessLink stands for the TAP and
+makes those connections.** Every published example that lists more than one element has this
+shape: the standard's Annex E.30 as transcribed in the IJTAG benchmark set
 (``ICL/Standard/E30.icl``: two core instances in one instruction's list, their scan inputs
 unconnected, in a top module with no scan ports), and the P1687-era listings in Zadegan et al.,
 "Reusing and Retargeting On-Chip Instrument Access Procedures in IEEE P1687" (2012), which list
@@ -103,16 +111,24 @@ element nearest TDI. A second-hand summary of the standard, the notes in
 ``0BananaBig0/icl_toolsets`` (a repository that describes itself as AI-created, not checked
 against the text), gives the same order for clause 6.4.17, and reports that Tessent 2026.2
 rejects an explicit binding of a listed interface's scan input, and a TAP scan-out port with a
-``Source``. Each entry names its interface because a SIB or ScanMux module declares two
-(``client`` and ``host``). Up to 0.0.6 the list held only the slot whose ``SO`` drives ``tdo``
-(up to 0.0.5, the first slot's bare instance name), next to an explicit ``tdi``-to-``tdo``
-chain in the top module; no published example has that shape. The other published shape, one
-wrapper instance holding the whole chain (a Tessent 2014.4 run used it), would add a level to
-every instance path in the ICL and PDL. **Not confirmed by any tool**: the vendored parser
-doesn't elaborate an AccessLink, Origen's o2 parses one and drops it, and MAST
-(``kouamojulesquentin/MAST-AnalogTest``) takes one interface per instruction and models no SIB
-below an AccessLink. The top-level slots' ``SEL`` ports stay unbound in the ``Instance``
-statements.
+``Source``. Each SIB or ScanMux entry names its interface because a SIB or ScanMux module
+declares two (``client`` and ``host``). An always-on instrument's module declares one
+``ScanInPort``/``ScanOutPort`` pair and no ``ScanInterface``, so a top-level one is listed by
+its bare instance name (``warptap_instr_<name>;``): there is no interface name to give. The
+vendored grammar allows an entry without one (``accessLink1149_ScanInterface_name :
+instance_name('.' scanInterface_name)?``), and the ``wdr_select`` list in the same ``E30.icl``
+names its two core instances bare, with a comment that listing the interface is optional for a
+module with one scan port. With its ``SI`` left to the AccessLink, such an instance has nothing
+to bind and is written with an empty body, ``Instance warptap_instr_<name> Of
+warptap_instr_<name> { }``, which the grammar's ``instance_def`` accepts. Up to 0.0.6 the list
+held only the slot whose ``SO`` drives ``tdo`` (up to 0.0.5, the first slot's bare instance
+name), next to an explicit ``tdi``-to-``tdo`` chain in the top module; no published example
+has that shape. The other published shape, one wrapper instance holding the whole chain (a
+Tessent 2014.4 run used it), would add a level to every instance path in the ICL and PDL.
+**Not confirmed by any tool**: the vendored parser doesn't elaborate an AccessLink, Origen's o2
+parses one and drops it, and MAST (``kouamojulesquentin/MAST-AnalogTest``) takes one interface
+per instruction and models no SIB below an AccessLink. The top-level SIBs' and ScanMuxes'
+``SEL`` ports stay unbound in the ``Instance`` statements (an always-on instrument has none).
 
 **The vendored raw ICL parser checks the AccessLink's grammar only**: up to 0.0.6 it could not
 parse any ordinarily formatted AccessLink, because a *lexer* rule, ``AccessLinkGeneric_def``,
@@ -166,6 +182,7 @@ from warptap.icl_model import (
     OneHotDataGroup,
     PhysicalGraph,
     ScanMuxNode,
+    iter_instruments,
     validate_one_hot_data_group,
 )
 from warptap.tap_ports import TCK, TDI, TDO, TMS, TRST_N
@@ -231,7 +248,11 @@ def _slot_instance_name(slot: ChainSlot) -> str:
     """The ``Instance`` name a chain slot is referred to by, regardless of kind -- a SIB uses
     :func:`_sib_instance_name`; a :class:`~warptap.icl_model.ScanMuxNode` reuses its own module
     type name (see :func:`_render_scan_mux_instance`'s docstring for why that's correct: each
-    mux module type is only ever instantiated once)."""
+    mux module type is only ever instantiated once). An always-on instrument (a bare
+    :class:`~warptap.icl_model.InstrumentNode` slot) is the one instance of its instrument
+    module, ``warptap_instr_<name>``, the name a gated instrument's instance has too."""
+    if isinstance(slot, InstrumentNode):
+        return f"{INSTRUMENT_MODULE_PREFIX}{slot.name}"
     if isinstance(slot, ScanMuxNode):
         return _scan_mux_module_type(slot.mux_name)
     return _sib_instance_name(slot.sib_name)
@@ -450,8 +471,9 @@ def _render_aliases(aliases, register_name: str) -> list:
 
 def render_instrument_module(instrument: InstrumentNode) -> str:
     """One ``Module`` block per distinct instrument, instantiated once (v1: exactly one
-    instance per instrument, matching :mod:`warptap.sib_plan`'s own one-SIB-per-instrument
-    scope). READ (``rtl/bc1_shift_only.v`` shape, no update latch): a plain
+    instance per instrument, wherever it sits: behind its SIB, as a mux arm's instrument, or,
+    for an always-on instrument, directly in its chain; the module is the same block in each
+    case). READ (``rtl/bc1_shift_only.v`` shape, no update latch): a plain
     ``ScanRegister{ScanInSource SI;}`` -- ``CaptureSource`` bound to the real host net when
     ``signal_bits`` is given, or replaced by an explanatory comment for a fixed-value stub
     (see module docstring). WRITE (``rtl/instrument_write.v`` shape, a real update latch): the
@@ -627,6 +649,22 @@ def _render_scan_mux_instance(node: ScanMuxNode, prev_so: str | None) -> tuple:
     return lines, f"{mux_instance}.SO"
 
 
+def _render_always_on_instance(instrument: InstrumentNode, prev_so: str | None) -> str:
+    """An always-on instrument's one ``Instance warptap_instr_<name> Of warptap_instr_<name>``,
+    placed in its chain where it sits, its ``SI`` bound to ``prev_so`` (unless it's ``None``,
+    see :func:`_scan_in_binding`). That binding is all there is: the instrument module has no
+    select port, and the register is on the scan path whenever its chain is. Unbound, the body
+    is empty, ``{ }``, which ``instance_def`` in the vendored grammar accepts (zero
+    ``instance_item``)."""
+    if instrument.width < 1:
+        raise IclEmitError(
+            f"always-on instrument {instrument.name!r} has width {instrument.width}: an "
+            "instrument needs at least 1 bit"
+        )
+    instance = _slot_instance_name(instrument)
+    return f"Instance {instance} Of {instance} {{ {_scan_in_binding(prev_so)}}}"
+
+
 def _render_chain_instances(chain, prev_so: str | None) -> tuple:
     """One level of a chain: each slot's own ``Instance <sib> Of warptap_sib`` binds ``SI``
     to ``prev_so`` (the previous slot's ``SO``, or the caller's own entry point; ``None``
@@ -635,14 +673,21 @@ def _render_chain_instances(chain, prev_so: str | None) -> tuple:
     nested sub-chain's own final ``SO``, mirroring exactly how :func:`~warptap.sib_insert.
     _insert_chain` threads ``prev_so``/wires a hierarchy slot's ``nested_so``. A
     :class:`~warptap.icl_model.ScanMuxNode` slot delegates to :func:`_render_scan_mux_instance`
-    instead -- an N-arm generalization of the same ``fromSO`` idea, not a different shape.
+    instead -- an N-arm generalization of the same ``fromSO`` idea, not a different shape. An
+    always-on instrument (a bare :class:`~warptap.icl_model.InstrumentNode` slot) is one
+    instance of its instrument module with only its ``SI`` bound, the same way
+    (:func:`_render_always_on_instance`); its ``SO`` is what the next slot's ``SI`` takes.
     Returns ``(lines, final_so)`` -- ``final_so`` is this chain's own last slot's ``SO``
     reference, for the caller to thread as its own ``prev_so`` (top level) or bind into an
-    enclosing SIB's own ``fromSO`` (nested)."""
+    enclosing SIB's own ``fromSO`` or a mux's ``fromArmK`` (nested)."""
     lines: List[str] = []
     bound = prev_so is not None
     for node in chain:
         scan_in = prev_so if bound else None
+        if isinstance(node, InstrumentNode):
+            lines.append(_render_always_on_instance(node, scan_in))
+            prev_so = f"{_slot_instance_name(node)}.SO"
+            continue
         if isinstance(node, ScanMuxNode):
             mux_lines, prev_so = _render_scan_mux_instance(node, scan_in)
             lines.extend(mux_lines)
@@ -696,39 +741,27 @@ def render_sib_instances(
     ``SO``, or to the top module's own ``TDI`` for the first slot, mirroring
     :mod:`warptap.sib_insert`'s own ``prev_so`` threading exactly. Each leaf instrument gets
     its own ``Instance <instr> Of warptap_instr_<name> { InputPort SI = <sib>.toSI; }``,
-    nested behind its gating SIB's own host-side scan-out.
+    nested behind its gating SIB's own host-side scan-out. An always-on instrument is a slot of
+    its own: ``Instance <instr> Of warptap_instr_<name> { InputPort SI = <prev>; }`` in its
+    chain where it sits, threaded like any other slot, with nothing else to bind.
 
     ``bind_top_level_scan_ins=False`` leaves the top-level slots' ``SI`` unbound, for an
-    AccessLink listing them to connect (:func:`to_icl`); nested slots stay bound either way."""
+    AccessLink listing them to connect (:func:`to_icl`); nested slots stay bound either way. A
+    top-level always-on instance then has an empty body, ``{ }``."""
     entry = TDI if bind_top_level_scan_ins else None
     lines, _final_so = _render_chain_instances(graph.chain, prev_so=entry)
     return lines
 
 
-def _collect_instruments(chain, seen: dict) -> None:
-    """Recursively walk a chain (and any nested sub-chains, including inside a
-    :class:`~warptap.icl_model.ScanMuxNode`'s own arms) collecting each distinct leaf
-    instrument by name, first-seen order -- mirrors :func:`_render_chain_instances`'s own
-    traversal shape."""
-    for node in chain:
-        if isinstance(node, ScanMuxNode):
-            for arm in node.arms:
-                if arm.nested:
-                    _collect_instruments(arm.nested, seen)
-                elif arm.instrument is not None and arm.instrument.name not in seen:
-                    seen[arm.instrument.name] = arm.instrument
-        elif node.nested:
-            _collect_instruments(node.nested, seen)
-        elif node.instrument is not None and node.instrument.name not in seen:
-            seen[node.instrument.name] = node.instrument
-
-
 def _collect_scan_muxes(chain, seen: dict) -> None:
     """Recursively walk a chain (and any nested sub-chains, including inside a
     :class:`~warptap.icl_model.ScanMuxNode`'s own arms) collecting each distinct
-    :class:`~warptap.icl_model.ScanMuxNode` by name, first-seen order -- mirrors
-    :func:`_collect_instruments`'s own traversal shape."""
+    :class:`~warptap.icl_model.ScanMuxNode` by name, first-seen order, in the order
+    :func:`~warptap.icl_model.iter_instruments` walks instruments. An always-on instrument slot
+    holds no mux and is skipped."""
     for node in chain:
+        if isinstance(node, InstrumentNode):
+            continue
         if isinstance(node, ScanMuxNode):
             if node.mux_name not in seen:
                 seen[node.mux_name] = node
@@ -737,6 +770,17 @@ def _collect_scan_muxes(chain, seen: dict) -> None:
                     _collect_scan_muxes(arm.nested, seen)
         elif node.nested:
             _collect_scan_muxes(node.nested, seen)
+
+
+def _access_link_entry(slot: ChainSlot) -> str:
+    """How the AccessLink's ``ScanInterface`` list names a top-level slot. A SIB or a mux
+    declares two kinds of interface (``client`` and a host one), so the entry names
+    ``<instance>.client``. An always-on instrument's module declares one ``ScanInPort``/
+    ``ScanOutPort`` pair and no ``ScanInterface``, so there is no interface name to give: the
+    entry is the bare instance name (see the module docstring)."""
+    if isinstance(slot, InstrumentNode):
+        return _slot_instance_name(slot)
+    return f"{_slot_instance_name(slot)}.client"
 
 
 def to_icl(
@@ -755,15 +799,19 @@ def to_icl(
 
     Emits: ``render_sib_module_type()`` once, one ``render_scan_mux_module()`` per distinct
     :class:`~warptap.icl_model.ScanMuxNode` (any depth/branch), one ``render_instrument_
-    module()`` per distinct instrument, then the top module, in one of two forms.
+    module()`` per distinct instrument (always-on ones included), then the top module, in one
+    of two forms. An always-on instrument is one ``Instance`` of its module in its chain where
+    it sits, threaded like any other slot (see :func:`render_sib_instances`).
 
     With ``include_access_link`` (the default), the top module holds the SIB/mux/instrument
     ``Instance`` statements (``render_sib_instances``) with the top-level slots' ``SI`` unbound,
     then a trailing ``AccessLink warptap_tap Of STD_1149_1_2001`` block: ``BSDLEntity <entity>;``
     then ``<instruction> { ScanInterface { <slot>.client; ... } }``, which lists the ``client``
     interface of every top-level slot from TDI to TDO (a SIB and a mux both declare the same
-    ``ScanInterface client { Port SI; Port SEL; Port SO; }``). The instruction is the one that
-    selects the network, ``IJTAG_ACCESS`` by default
+    ``ScanInterface client { Port SI; Port SEL; Port SO; }``). A top-level always-on
+    instrument is listed by its bare instance name, ``warptap_instr_<name>;``, since its module
+    declares no ``ScanInterface``; its instance has an empty body. The instruction is the one
+    that selects the network, ``IJTAG_ACCESS`` by default
     (:data:`warptap.bsdl_emit.IJTAG_ACCESS_BSDL_INSTRUCTION`, see ``ijtag_access``), named
     exactly as :func:`warptap.bsdl_emit.to_bsdl` declares it, so the ICL and the BSDL agree. The
     top module declares no TAP ports: the AccessLink stands for the TAP. No ``ActiveSignals``
@@ -810,7 +858,8 @@ def to_icl(
     for mux in seen_muxes.values():
         module_type_blocks.append(render_scan_mux_module(mux))
     seen_instruments: dict = {}
-    _collect_instruments(graph.chain, seen_instruments)
+    for instrument in iter_instruments(graph.chain):  # first occurrence of each name
+        seen_instruments.setdefault(instrument.name, instrument)
     for instrument in seen_instruments.values():
         module_type_blocks.append(render_instrument_module(instrument))
 
@@ -829,15 +878,16 @@ def to_icl(
             "    AccessLink warptap_tap Of STD_1149_1_2001 {",
             f"        BSDLEntity {bsdl_entity_name or root.name};",
             f"        {instruction} {{ ScanInterface {{",
-            *(f"            {_slot_instance_name(slot)}.client;" for slot in graph.chain),
+            *(f"            {_access_link_entry(slot)};" for slot in graph.chain),
             "        } }",
             "    }",
         ]
     else:
         last_so = f"{_slot_instance_name(graph.chain[-1])}.SO" if graph.chain else TDI
-        # Both a SibNode's own SO (render_sib_module_type's SR) and a ScanMuxNode's own SO
+        # A SibNode's own SO (render_sib_module_type's SR), a ScanMuxNode's own SO
         # (render_scan_mux_module's SO/SELREG pairing, now correctly scalar per
-        # _scan_port_bit_ref's own docstring) are always exactly 1 bit -- tdo, the real physical
+        # _scan_port_bit_ref's own docstring) and an always-on instrument's SO (one bit of its
+        # register, render_instrument_module) are always exactly 1 bit -- tdo, the real physical
         # TDO pin, stays scalar unconditionally, matching every other top-level TAP pin here.
         top_lines = [
             f"Module {root.name} {{",

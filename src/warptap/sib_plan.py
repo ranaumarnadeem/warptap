@@ -1,8 +1,8 @@
 """Pure planning phase for SIB network insertion (implementation_plan.md §7 Stage 4, §3.2).
 Mirrors bsr_plan.py's split: this module only decides *what* the network looks like: one
-top-level SIB per requested instrument or nested sub-network, chained TDI-side-first in
-caller-given order. The impure surgery that actually inserts cells into a netlist lives in
-``sib_insert.py``.
+top-level SIB per requested instrument or nested sub-network (or a bare always-on instrument,
+see :class:`InstrumentSpec`), chained TDI-side-first in caller-given order. The impure
+surgery that actually inserts cells into a netlist lives in ``sib_insert.py``.
 
 Unlike ``build_bsr_plan``, this isn't derived from a target module's existing ports --
 instruments are explicitly caller-specified, since warptap doesn't invent instrument content
@@ -15,6 +15,7 @@ from typing import NamedTuple, Sequence, Union
 
 from warptap.icl_model import (
     Alias,
+    ChainSlot,
     InstrumentDirection,
     InstrumentNode,
     ModuleInstance,
@@ -26,6 +27,11 @@ from warptap.icl_model import (
 
 
 class InstrumentSpec(NamedTuple):
+    """One instrument. By default it gets a SIB of its own, ``sib_<name>``. With
+    ``always_on=True`` it gets none: a bare :class:`~warptap.icl_model.InstrumentNode` sits in
+    the chain where the spec is listed (at the top level, or among a :class:`HierarchySpec`'s
+    children, beside SIBs or several in series), in the scan path whenever that chain is."""
+
     name: str
     width: int
     capture_value: int
@@ -33,6 +39,7 @@ class InstrumentSpec(NamedTuple):
     signal_bits: tuple[SignalBinding, ...] = ()
     aliases: tuple[Alias, ...] = ()  # named sub-fields PDL's iWrite/iRead can address (Stage 15)
     capture_sync: bool = False  # READ only: a two-TCK-flop synchronizer before capture
+    always_on: bool = False  # no SIB of its own: in the path whenever its chain is
 
 
 class HierarchySpec(NamedTuple):
@@ -44,7 +51,13 @@ class HierarchySpec(NamedTuple):
     :class:`~warptap.icl_model.ModuleInstance` node of its own -- only leaf instruments ever
     do, flattened into one sibling list under the root regardless of nesting depth (SIBs
     themselves were never part of the dotted-address space, matching v1's existing
-    sibling-addressing convention)."""
+    sibling-addressing convention).
+
+    When the only child is one always-on :class:`InstrumentSpec`, the SIB gates that
+    instrument directly (``SibNode(sib_<name>, instrument=...)``, the one form
+    :func:`~warptap.icl_model.validate_physical_graph` accepts for it). Adding a second child
+    turns the SIB's content into a nested chain, with the always-on instrument as a slot in
+    it."""
 
     name: str
     children: tuple["_Spec", ...]
@@ -53,13 +66,17 @@ class HierarchySpec(NamedTuple):
 _Spec = Union[InstrumentSpec, HierarchySpec]
 
 
-def _build_node(spec: _Spec) -> tuple[SibNode, list[ModuleInstance]]:
-    """One spec -> one SibNode, plus whatever flat ModuleInstance children it (or its own
-    nested specs, recursively) contribute -- a HierarchySpec contributes none of its own,
-    only its descendants' leaf instruments do."""
+def _build_node(spec: _Spec) -> tuple[ChainSlot, list[ModuleInstance]]:
+    """One spec -> one chain slot (a SibNode, or a bare InstrumentNode for an always-on
+    instrument), plus whatever flat ModuleInstance children it (or its own nested specs,
+    recursively) contribute -- a HierarchySpec contributes none of its own, only its
+    descendants' leaf instruments do."""
     if isinstance(spec, HierarchySpec):
         nested, module_children = _build_chain(spec.children)
-        return SibNode(sib_name=f"sib_{spec.name}", instrument=None, nested=nested), module_children
+        sib_name = f"sib_{spec.name}"
+        if len(nested) == 1 and isinstance(nested[0], InstrumentNode):
+            return SibNode(sib_name=sib_name, instrument=nested[0]), module_children
+        return SibNode(sib_name=sib_name, instrument=None, nested=nested), module_children
 
     instrument = InstrumentNode(
         name=spec.name,
@@ -70,17 +87,19 @@ def _build_node(spec: _Spec) -> tuple[SibNode, list[ModuleInstance]]:
         aliases=spec.aliases,
         capture_sync=spec.capture_sync,
     )
+    if spec.always_on:
+        return instrument, [ModuleInstance(name=spec.name)]
     node = SibNode(sib_name=f"sib_{spec.name}", instrument=instrument)
     return node, [ModuleInstance(name=spec.name)]
 
 
-def _build_chain(specs: Sequence[_Spec]) -> tuple[tuple[SibNode, ...], list[ModuleInstance]]:
+def _build_chain(specs: Sequence[_Spec]) -> tuple[tuple[ChainSlot, ...], list[ModuleInstance]]:
     """One level of a chain: duplicate-name checking here is local to this level's own
     ``specs`` (matching this function's original, pre-nesting behavior exactly for a flat
     list) -- :func:`~warptap.icl_model.validate_physical_graph` is the authoritative,
     whole-tree check that also catches a duplicate across different levels."""
     seen: set[str] = set()
-    chain: list[SibNode] = []
+    chain: list[ChainSlot] = []
     module_children: list[ModuleInstance] = []
 
     for spec in specs:
@@ -98,8 +117,10 @@ def _build_chain(specs: Sequence[_Spec]) -> tuple[tuple[SibNode, ...], list[Modu
 def build_sib_plan(
     specs: Sequence[_Spec], *, top_name: str = "top"
 ) -> tuple[PhysicalGraph, ModuleInstance]:
-    """One top-level SIB per spec, chained in ``specs`` order (index 0 nearest TDI --
-    ``PhysicalGraph.chain``'s own documented ordering). A :class:`HierarchySpec` recurses,
+    """One top-level slot per spec, chained in ``specs`` order (index 0 nearest TDI --
+    ``PhysicalGraph.chain``'s own documented ordering): a SIB per :class:`InstrumentSpec`, or
+    a bare always-on :class:`~warptap.icl_model.InstrumentNode` for one with
+    ``always_on=True`` (see :class:`InstrumentSpec`). A :class:`HierarchySpec` recurses,
     gating a nested sub-network instead of a single instrument -- built the same way at every
     depth. Each SIB is named ``f"sib_{spec.name}"``, deterministic and human-legible in
     emitted RTL/attributes.
