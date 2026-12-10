@@ -9,6 +9,16 @@ involved here; the impure surgery that actually inserts cells into a netlist liv
 **Cell numbers count from TDI.** Cell 0 is the first cell after TDI, the order the chain is
 built in. BSDL numbers the other way, cell 0 nearest TDO;
 :func:`warptap.bsdl_emit.to_bsdl` renumbers.
+
+**Two output styles** (:data:`OUTPUT_STYLES`). ``"three_state"``, the default, gives each
+output or inout bit a control cell and a driven cell, and the pin a tri-state driver.
+``"two_state"`` gives each output bit one cell and no tri-state driver at all: the pin is
+driven through a mode mux of its own, always. It suits a flow that can't hold tri-state
+logic (a two-valued simulator, say), and it is the style a design with an IJTAG network on
+the same TAP uses. An inout gets the same pair of cells (a control cell and a bidirectional
+one) in either style, and the design's own tri-state driver is kept: in the two-state style it
+is fed through the register's mode muxes, where the three-state style replaces it with a
+``$tribuf`` of its own.
 """
 
 from __future__ import annotations
@@ -19,18 +29,22 @@ from typing import NamedTuple
 from warptap.netlist import Module
 
 
+OUTPUT_STYLES = ("three_state", "two_state")
+
+
 class BsrFunction(enum.Enum):
     INPUT = "input"
+    OUTPUT2 = "output2"  # a two-state output: output_style="two_state"
     OUTPUT3 = "output3"
     CONTROL = "control"
     INTERNAL = "internal"  # reserved for BSDL-schema completeness; v1 never emits this
-    CLOCK = "clock"  # reserved for BSDL-schema completeness; v1 never emits this
+    CLOCK = "clock"  # a clock input's observe-only cell: observe_clocks=True
     BIDIR = "bidir"
 
 
 class BsrCell(NamedTuple):
     cell_number: int
-    cell_type: str  # "BC_1" | "BC_7" in v1; open string since BC_4/8/9/10 are deferred, not rejected
+    cell_type: str  # "BC_1" | "BC_2" | "BC_4" (a clock) | "BC_7"; open: BC_8/9/10 deferred
     port_name: str  # a real top-level port name, or f"{port}_oe" for a control cell
     function: BsrFunction
     safe_value: int  # 0 or 1
@@ -71,6 +85,7 @@ class BsrPlan(NamedTuple):
     # Every top-level port of the module the plan was built from, skipped ones included, in
     # declaration order: what a BSDL port list declares (:func:`warptap.bsdl_emit.to_bsdl`).
     ports: tuple[BsrPort, ...] = ()
+    output_style: str = "three_state"  # one of OUTPUT_STYLES
 
 
 def build_bsr_plan(
@@ -78,6 +93,8 @@ def build_bsr_plan(
     *,
     clock_ports: frozenset[str] = frozenset(),
     excluded_ports: frozenset[str] = frozenset(),
+    output_style: str = "three_state",
+    observe_clocks: bool = False,
 ) -> BsrPlan:
     """Walk ``module``'s top-level ports (declaration order; see ``Module.ports()``)
     and build the BSR cell list: one cell per input bit, and a control cell then a driven
@@ -111,8 +128,26 @@ def build_bsr_plan(
     an IEEE mandate, a de facto convention worth matching so warptap's own output
     looks normal to any real boundary-scan tool. Each bit of a multi-bit output gets its
     own control cell: an inout bus's bits can each have their own enable.
+
+    With ``output_style="two_state"`` an output bit gets a single ``BC_2`` cell
+    (:attr:`BsrFunction.OUTPUT2`) and no control cell; an inout bit still gets a control cell and
+    a bidirectional ``BC_7`` cell. Anything not in :data:`OUTPUT_STYLES` raises ValueError.
+
+    With ``observe_clocks`` a port in ``clock_ports`` (an input; two_state only) gets an
+    observe-only ``BC_4`` cell per bit (:attr:`BsrFunction.CLOCK`) instead of being skipped:
+    it captures the pin and drives nothing. IEEE 1149.1 asks every system pin to be at least
+    observed. ``excluded_ports`` still leaves a port without a cell.
     """
-    skip = clock_ports | excluded_ports
+    if output_style not in OUTPUT_STYLES:
+        raise ValueError(
+            f"output_style must be one of {', '.join(repr(s) for s in OUTPUT_STYLES)}, "
+            f"got {output_style!r}"
+        )
+    two_state = output_style == "two_state"
+    if observe_clocks and not two_state:
+        raise ValueError("observe_clocks needs output_style='two_state'")
+    observed = clock_ports - excluded_ports if observe_clocks else frozenset()
+    skip = (clock_ports | excluded_ports) - observed
     cells: list[BsrCell] = []
     skipped: list[str] = []
     ports: list[BsrPort] = []
@@ -133,10 +168,24 @@ def build_bsr_plan(
         bits = (
             [bsr_port.hdl_bit(p) for p in range(bsr_port.width)] if bsr_port.is_vector else [None]
         )
+        if port.name in observed and port.direction != "input":
+            raise ValueError(f"clock port {port.name!r} is not an input: it can't be observed")
         for bit in bits:
+            if port.name in observed:
+                cells.append(
+                    BsrCell(cell_number, "BC_4", port.name, BsrFunction.CLOCK, 0, None, bit)
+                )
+                cell_number += 1
+                continue
             if port.direction == "input":
                 cells.append(
                     BsrCell(cell_number, "BC_1", port.name, BsrFunction.INPUT, 0, None, bit)
+                )
+                cell_number += 1
+                continue
+            if two_state and port.direction == "output":
+                cells.append(
+                    BsrCell(cell_number, "BC_2", port.name, BsrFunction.OUTPUT2, 0, None, bit)
                 )
                 cell_number += 1
                 continue
@@ -156,4 +205,6 @@ def build_bsr_plan(
             )
             cell_number += 1
 
-    return BsrPlan(cells=cells, skipped_ports=skipped, ports=tuple(ports))
+    return BsrPlan(
+        cells=cells, skipped_ports=skipped, ports=tuple(ports), output_style=output_style
+    )

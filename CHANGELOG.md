@@ -78,10 +78,50 @@ implementation stage.
   `IJTAG_NETWORK[<n>]`, where `n` is the network's length after a reset, with every SIB closed.
   Without a register UrJTAG 2021.03 drops the instruction; with it, `bsdl dump` lists
   `IJTAG_ACCESS 1100 IJTAG_NETWORK`. The `DESIGN_WARNING` says that the register grows as SIBs
-  open. Output without `network` is unchanged, as are the files for `ijtag_access_opcode=None`
-  and for a boundary-scan design, which refuse `network`. For autoMBIST: moving to this version
+  open. Output without `network` is unchanged. A file that declares no IJTAG_ACCESS refuses it:
+  `ijtag_access_opcode=None`, or a boundary-scan design without `ijtag_network=True`. For autoMBIST: moving to this version
   changes nothing by itself. Once `describe_test_access_tap` passes `network=graph` for the
   IJTAG_ACCESS TAP, its BSDL has the register and UrJTAG lists the instruction.
+
+The boundary-scan additions are opt-in: insertions that don't ask for them build the same netlists,
+BSDL and integrity programs as before them (`tests/test_existing_insertions_unchanged.py`).
+
+- **Two-state boundary outputs** (`build_bsr_plan(..., output_style="two_state")`): one `BC_2`
+  cell per output bit (`BsrFunction.OUTPUT2`), no control cell and no tri-state buffer. Each
+  output's mode mux is a cell of its own (`warptap_bsr_<n>_mode`, module `bsr_mode_mux`) on the
+  functional path, the instruction decode and gated strobes are in one module
+  (`warptap_bsr_decode`, `bsr_decode`), and the output cell (`bc2_output2`) captures the pin
+  side of its mux. An inout gets a control cell and a bidirectional one (see below).
+- **Inout pads in a two-state plan**: each bit gets a `BC_1` control cell (`CONTROL`) and a `BC_7`
+  bidirectional cell (`BIDIR`), both `bc2_output2` cells with a mode mux each. The design's own
+  tri-state driver (`assign io = oe ? v : 1'bz;`) is kept: its enable and data come through the
+  two mode muxes (`warptap_bsr_<n>_drive`, a `$mux` with a `z` operand), and the pad -- the net
+  the design reads -- is not moved. The bidir cell captures the pad whoever drives it; under
+  EXTEST the register drives the pad while its control cell holds 1 and releases it at 0.
+  `TwoStateBoundaryRegister` models them (`set_pad`, `drives`). The integrity program has an
+  `inout` pin per pad bit (`value`, `drive`, `care`: the tester drives a released pad, the
+  program checks a driven one) and one more EXTEST scan with the pads released; a design without
+  an inout builds the program it always did.
+- **A boundary register and an IJTAG network on one TAP**: `insert_bsr(..., graph=,
+  ijtag_access_opcode=, chip_reset=, chip_reset_active_low=)` with a two-state plan. The TAP is
+  `tap_core_access`: IJTAG_ACCESS selects the network alone, EXTEST, SAMPLE and PRELOAD keep the
+  boundary register. A WRITE instrument on a port the register serves is refused.
+- `TapModel(has_boundary=)` and `decode_instruction(has_boundary=)` for that TAP;
+  `warptap.bsr_model.TwoStateBoundaryRegister`.
+- **BSDL**: `output2` cells for a two-state plan, and `to_bsdl(..., ijtag_network=True)` for the
+  shared TAP (the boundary register for EXTEST/SAMPLE/PRELOAD, IJTAG_ACCESS beside it). Read back
+  by `tests/bsdl_grammar.py`, a reader written from the BSDL grammar that shares no code with the
+  emitter, and driven into the inserted RTL with nothing but the file.
+- **Integrity program version 2** for a boundary design (`build_integrity_program(...,
+  boundary=plan)`, `TapConfig(has_boundary=True)`): input pins to drive and output pins to check,
+  per TCK period, and the `boundary_*` tests; `check_integrity(..., observed_pins)`. Version 1
+  programs are unchanged.
+- **Observe-only cells on clock pins** (`build_bsr_plan(..., observe_clocks=True)`, two-state):
+  a `BC_4` cell per clock bit (`BsrFunction.CLOCK`), declared `clock` in the BSDL.
+- **Chip reset pins in the boundary program** (`build_integrity_program(..., reset_pins={name:
+  asserting_level})`): asserted during every TRST and released otherwise, and with them or clock
+  cells a last test, `boundary_clock_reset`, that samples the resets at both levels and the
+  clocks at 0 and 1 with the resets asserted while any clock moves.
 
 ## [0.0.7] - 2026-11-22
 

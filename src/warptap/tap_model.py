@@ -201,19 +201,22 @@ def decode_instruction(
     *,
     has_idcode: bool = True,
     ijtag_access_opcode: int | None = None,
+    has_boundary: bool = False,
 ) -> Instruction:
     """Map a shifted-in IR opcode to an Instruction. Unimplemented/reserved opcodes (and
     the IDCODE opcode when IDCODE isn't configured) decode to BYPASS, matching common
     real-TAP practice and keeping the TDO mux's default case safe. With
     ``ijtag_access_opcode``, that opcode decodes to IJTAG_ACCESS, and EXTEST's and
-    SAMPLE/PRELOAD's decode to BYPASS: there is no boundary register for them to select."""
-    if ijtag_access_opcode is not None:
-        if opcode == ijtag_access_opcode:
-            return Instruction.IJTAG_ACCESS
-    elif opcode == OPCODE_EXTEST:
-        return Instruction.EXTEST
-    elif opcode == OPCODE_SAMPLE_PRELOAD:
-        return Instruction.SAMPLE_PRELOAD
+    SAMPLE/PRELOAD's decode to BYPASS: there is no boundary register for them to select --
+    unless ``has_boundary``, a TAP with both (``rtl/tap_core_access.v``), where they keep
+    theirs."""
+    if ijtag_access_opcode is not None and opcode == ijtag_access_opcode:
+        return Instruction.IJTAG_ACCESS
+    if ijtag_access_opcode is None or has_boundary:
+        if opcode == OPCODE_EXTEST:
+            return Instruction.EXTEST
+        if opcode == OPCODE_SAMPLE_PRELOAD:
+            return Instruction.SAMPLE_PRELOAD
     if has_idcode and opcode == OPCODE_IDCODE:
         return Instruction.IDCODE
     if opcode == bypass_opcode(ir_width):
@@ -305,6 +308,7 @@ class TapModel:
         has_idcode: bool = True,
         idcode_value: int = IDCODE_VALUE,
         ijtag_access_opcode: int | None = None,
+        has_boundary: bool = False,
     ):
         if has_idcode and (problem := idcode_value_error(idcode_value)):
             raise TapModelError(problem)
@@ -315,6 +319,7 @@ class TapModel:
         self.ir_width = ir_width
         self.has_idcode = has_idcode
         self.ijtag_access_opcode = ijtag_access_opcode
+        self.has_boundary = has_boundary
         # What the network's data register is registered under.
         self.network_instruction = network_access_instruction(ijtag_access_opcode)
         bypass = BypassRegister()
@@ -404,6 +409,7 @@ class TapModel:
                 self.ir_width,
                 has_idcode=self.has_idcode,
                 ijtag_access_opcode=self.ijtag_access_opcode,
+                has_boundary=self.has_boundary,
             )
         elif old_state is TapState.CAPTURE_DR:
             self._active_dr().capture()

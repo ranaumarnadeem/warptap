@@ -71,6 +71,26 @@ live length, so the fed bits replace all of the chain's content: a captured valu
 but never a SIB's state or a WRITE register's commit, and the two models only ever disagree
 bit-for-bit. ``live_values`` pins a live instrument to a known value instead.
 
+**A boundary register** (``boundary``, a two-state plan, with ``TapConfig.has_boundary``) adds
+design pins: the program drives every boundary input pin and expects what every output pin
+reads while EXTEST drives it, a *version 2* program (:class:`PinColumn`). Before
+``tms_reset`` it runs:
+
+- ``boundary_sample``: SAMPLE captures the driven input pins, and the register's length shows
+  in the sentinel;
+- ``boundary_extest``: PRELOAD, then EXTEST with each value loaded into the output cells
+  read at the pins and captured back, while the input cells capture pins that change;
+- ``boundary_isolation``: DR scans under IDCODE, BYPASS and IJTAG_ACCESS leave what PRELOAD
+  set (the register captures and updates under its own instructions only);
+- ``boundary_hold``: a scan paused in the middle of the register and resumed;
+- ``boundary_reset``: TRST clears the update stages;
+- ``boundary_clock_reset`` (with clock cells or ``reset_pins``): SAMPLE captures the resets
+  at both levels and the clocks at 0 and 1, the resets asserted while a clock moves.
+
+An output is don't-care wherever EXTEST doesn't drive it -- the design does, which two
+lockstep models (driving 0 and 1) can't know. Under SAMPLE the output cells capture the
+design's value, so those bits are don't-care too.
+
 What the program can't see: whatever a TAP register does while another instruction is
 selected (every DR read starts with a capture), decodes of the opcodes Update-IR never
 latches (it normalizes every unimplemented one to BYPASS), TDO outside the shift states,
@@ -92,6 +112,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence, Union
 
+from warptap.bsr_model import TwoStateBoundaryRegister
+from warptap.bsr_plan import BsrFunction, BsrPlan
 from warptap.errors import WarptapError
 from warptap.icl_model import (
     InstrumentDirection,
@@ -127,6 +149,7 @@ from warptap.tap_model import (
 
 PROGRAM_FORMAT = "warptap-tck-program"
 PROGRAM_VERSION = 1
+PROGRAM_VERSION_PINS = 2  # version 1 plus the design pins to drive and to check
 
 # (tms, tdi, trst_n) per TCK cycle; both end in Run-Test/Idle.
 TRST_LEAD_IN: tuple[tuple[int, int, int], ...] = ((0, 0, 0), (0, 0, 0), (0, 0, 1))
@@ -195,12 +218,18 @@ class TapConfig:
     :data:`~warptap.tap_model.OPCODE_IJTAG_ACCESS`, is what
     :func:`~warptap.sib_insert.insert_sib_network` inserts by default;
     ``ijtag_access_opcode=None`` is a TAP whose network EXTEST selects, inserted with the same
-    ``None``."""
+    ``None``.
+
+    ``has_boundary`` is a TAP with a two-state boundary register
+    (``insert_bsr`` of a two-state plan): EXTEST and SAMPLE/PRELOAD select it, with or without
+    an IJTAG network beside it on IJTAG_ACCESS. Without a network such a TAP has no
+    IJTAG_ACCESS (``ijtag_access_opcode=None``)."""
 
     ir_width: int = DEFAULT_IR_WIDTH
     has_idcode: bool = True
     idcode_value: int = IDCODE_VALUE
     ijtag_access_opcode: Optional[int] = OPCODE_IJTAG_ACCESS
+    has_boundary: bool = False
 
     def __post_init__(self) -> None:
         if self.has_idcode and (problem := idcode_value_error(self.idcode_value)):
@@ -215,6 +244,8 @@ class TapConfig:
             opcodes = {OPCODE_EXTEST, OPCODE_SAMPLE_PRELOAD, bypass_opcode(self.ir_width)}
         else:
             opcodes = {self.ijtag_access_opcode, bypass_opcode(self.ir_width)}
+            if self.has_boundary:
+                opcodes |= {OPCODE_EXTEST, OPCODE_SAMPLE_PRELOAD}
         if self.has_idcode:
             opcodes.add(OPCODE_IDCODE)
         return frozenset(opcodes)
@@ -229,7 +260,29 @@ class TapConfig:
             has_idcode=self.has_idcode,
             idcode_value=self.idcode_value,
             ijtag_access_opcode=self.ijtag_access_opcode,
+            has_boundary=self.has_boundary,
         )
+
+
+class PinColumn(NamedTuple):
+    """One design pin of a version 2 program: ``value`` is one ``0``/``1`` per TCK cycle,
+    driven for the period (an input), or what the pin reads before its rising edge where
+    ``care`` is 1 (an output; ``value`` is 0 where it is 0). An inout is both, at different
+    times: driven where ``drive`` is 1, read where ``care`` is 1."""
+
+    port: str
+    bit: Optional[int]  # the HDL bit number of a vector port, None for a 1-bit port
+    direction: str  # "input" | "output" | "inout"
+    value: str
+    care: str = ""  # outputs and inouts only
+    # An inout's ``drive``: 1 where the tester drives ``value`` onto the pad (the register
+    # has released it), 0 where it doesn't. ``care`` is 1 where the pad is checked against
+    # ``value`` (the register drives it); the two are never both 1.
+    drive: str = ""
+
+    @property
+    def name(self) -> str:
+        return self.port if self.bit is None else f"{self.port}[{self.bit}]"
 
 
 class TckCycle(NamedTuple):
@@ -246,6 +299,7 @@ class IntegrityTest(NamedTuple):
     name: str
     lead_in: tuple[tuple[int, int, int], ...]  # (tms, tdi, trst_n), ending in Run-Test/Idle
     ops: tuple[_IrOp, ...]  # played from Run-Test/Idle; empty for a program read from JSON
+    pins: tuple[tuple[int, ...], ...] = ()  # the input pins' values per lead_in cycle
 
 
 class IntegrityFailure(NamedTuple):
@@ -253,6 +307,7 @@ class IntegrityFailure(NamedTuple):
     cycle: int  # index into IntegrityProgram.cycles
     expected: int
     observed: int  # -1 for anything other than 0 or 1 (an unknown value)
+    pin: str = "tdo"  # or the output pin of a version 2 program
 
 
 class IntegrityResult(NamedTuple):
@@ -266,6 +321,7 @@ class IntegrityProgram:
     tap: TapConfig
     tests: tuple[IntegrityTest, ...]
     cycles: tuple[TckCycle, ...]
+    pins: tuple[PinColumn, ...] = ()  # a boundary design's: version 2
 
     def test_ranges(self) -> list[tuple[str, int, int]]:
         """``(name, start, stop)`` of each test's cycles, in program order."""
@@ -282,7 +338,11 @@ class IntegrityProgram:
         string of ``0``/``1`` per cycle field -- ``tms``, ``tdi``, ``trst_n``, ``shift``,
         ``tdo``, ``care`` -- each character one TCK cycle. ``tap`` has an
         ``ijtag_access_opcode`` only for a TAP with one; a ``tap`` without it, as every program
-        for a TAP whose network EXTEST selects has, reads back as that TAP."""
+        for a TAP whose network EXTEST selects has, reads back as that TAP.
+
+        A program with design pins is version 2: ``tap`` has ``has_boundary`` and ``pins``
+        lists each pin (``port``, ``bit``, ``direction``, ``value``, and an output's
+        ``care``), columns as the others (:class:`PinColumn`)."""
 
         def column(field: str) -> str:
             return "".join(str(int(getattr(cycle, field))) for cycle in self.cycles)
@@ -294,9 +354,11 @@ class IntegrityProgram:
         }
         if self.tap.ijtag_access_opcode is not None:
             tap["ijtag_access_opcode"] = self.tap.ijtag_access_opcode
-        return {
+        if self.tap.has_boundary:
+            tap["has_boundary"] = True
+        data = {
             "format": PROGRAM_FORMAT,
-            "version": PROGRAM_VERSION,
+            "version": PROGRAM_VERSION_PINS if self.pins else PROGRAM_VERSION,
             "tap": tap,
             "tests": [
                 {"name": name, "start": start, "stop": stop}
@@ -304,15 +366,32 @@ class IntegrityProgram:
             ],
             **{field: column(field) for field in ("tms", "tdi", "trst_n", "shift", "tdo", "care")},
         }
+        if self.pins:
+            data["pins"] = [
+                {
+                    "port": pin.port,
+                    "bit": pin.bit,
+                    "direction": pin.direction,
+                    "value": pin.value,
+                    **({"care": pin.care} if pin.direction in ("output", "inout") else {}),
+                    **({"drive": pin.drive} if pin.direction == "inout" else {}),
+                }
+                for pin in self.pins
+            ]
+        return data
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> IntegrityProgram:
         """The inverse of :meth:`to_json`. The tests carry only their names -- the cycles
         are the program."""
-        if data.get("format") != PROGRAM_FORMAT or data.get("version") != PROGRAM_VERSION:
+        version = data.get("version")
+        if data.get("format") != PROGRAM_FORMAT or version not in (
+            PROGRAM_VERSION,
+            PROGRAM_VERSION_PINS,
+        ):
             raise TapIntegrityError(
-                f"not a {PROGRAM_FORMAT} v{PROGRAM_VERSION} file "
-                f"(format={data.get('format')!r}, version={data.get('version')!r})"
+                f"not a {PROGRAM_FORMAT} v{PROGRAM_VERSION} or v{PROGRAM_VERSION_PINS} file "
+                f"(format={data.get('format')!r}, version={version!r})"
             )
         columns = {f: str(data[f]) for f in ("tms", "tdi", "trst_n", "shift", "tdo", "care")}
         count = len(columns["tms"])
@@ -336,6 +415,29 @@ class IntegrityProgram:
         )
         tap = data["tap"]
         ijtag_access_opcode = tap.get("ijtag_access_opcode")
+        pins: list[PinColumn] = []
+        if version == PROGRAM_VERSION_PINS:
+            for entry in data["pins"]:
+                pin = PinColumn(
+                    port=str(entry["port"]),
+                    bit=None if entry["bit"] is None else int(entry["bit"]),
+                    direction=str(entry["direction"]),
+                    value=str(entry["value"]),
+                    care=str(entry.get("care", "")),
+                    drive=str(entry.get("drive", "")),
+                )
+                strings = [pin.value]
+                strings += [pin.care] if pin.direction in ("output", "inout") else []
+                strings += [pin.drive] if pin.direction == "inout" else []
+                if pin.direction not in ("input", "output", "inout") or any(
+                    len(s) != count or set(s) - {"0", "1"} for s in strings
+                ):
+                    raise TapIntegrityError(f"malformed pin column {pin.name!r}")
+                if pin.direction == "inout" and any(
+                    c == "1" and d == "1" for c, d in zip(pin.care, pin.drive)
+                ):
+                    raise TapIntegrityError(f"pin {pin.name!r} is driven where it is checked")
+                pins.append(pin)
         return cls(
             tap=TapConfig(
                 ir_width=int(tap["ir_width"]),
@@ -344,11 +446,13 @@ class IntegrityProgram:
                 ijtag_access_opcode=(
                     None if ijtag_access_opcode is None else int(ijtag_access_opcode)
                 ),
+                has_boundary=bool(tap.get("has_boundary", False)),
             ),
             tests=tuple(
                 IntegrityTest(str(entry["name"]), (), ()) for entry in data["tests"]
             ),
             cycles=cycles,
+            pins=tuple(pins),
         )
 
 
@@ -375,9 +479,23 @@ def build_integrity_program(
     write_readback: bool = True,
     tap_paths: bool = True,
     network_hold: bool = True,
+    boundary: Optional[BsrPlan] = None,
+    reset_pins: Optional[Mapping[str, int]] = None,
 ) -> IntegrityProgram:
     """The integrity program for ``graph`` (and ``root``, its dotted-address tree, for the
     write/readback tests) behind a TAP configured as ``tap``.
+
+    ``boundary`` is the two-state plan ``insert_bsr`` gave the design, with a ``tap`` that
+    ``has_boundary``: the program is then version 2, driving every boundary input pin and
+    checking every boundary output pin while EXTEST drives it, and ends with the
+    ``boundary_*`` tests (see the module docstring). ``graph`` may be empty (no IJTAG
+    network, ``ijtag_access_opcode=None``).
+
+    ``reset_pins`` names the boundary input pins that reset the chip, each with the level
+    that asserts it: they are asserted during every TRST and released otherwise (not
+    driven with the other pins' patterns). With them, or with clock cells
+    (``observe_clocks``), a last ``boundary_clock_reset`` test samples the resets at both
+    levels and the clocks at 0 and 1, the resets asserted while any clock moves.
 
     ``live`` names the READ instruments whose capture depends on the design; the default is
     every READ instrument bound to a design signal. ``live_values`` gives the captured value
@@ -387,6 +505,8 @@ def build_integrity_program(
     ``network_hold`` each include a group of tests (see the module docstring)."""
     if margin < 1:
         raise TapIntegrityError(f"margin must be >= 1, got {margin}")
+    _check_boundary(graph, tap, boundary)
+    resets = _check_reset_pins(boundary, reset_pins)
     validate_physical_graph(graph)
     instruments = {ins.name: ins for ins in iter_instruments(graph.chain)}
     live_names = _live_instruments(instruments, live)
@@ -412,34 +532,312 @@ def build_integrity_program(
         tap_paths=tap_paths,
         network_hold=network_hold,
     )
-    cycles = _expected_cycles(
+    if boundary is not None:
+        # Before tms_reset, which stays last.
+        tests[-1:-1] = _boundary_tests(graph, tap, boundary, margin, resets)
+    cycles, pins = _expected_cycles(
         tests,
         tap,
         PhysicalGraph(chain=_recaptured(graph.chain, low)),
         PhysicalGraph(chain=_recaptured(graph.chain, high)),
+        boundary,
+        resets,
     )
-    return IntegrityProgram(tap=tap, tests=tuple(tests), cycles=tuple(cycles))
+    return IntegrityProgram(tap=tap, tests=tuple(tests), cycles=tuple(cycles), pins=pins)
 
 
-def check_integrity(program: IntegrityProgram, observed_tdo: Sequence[object]) -> IntegrityResult:
+def check_integrity(
+    program: IntegrityProgram,
+    observed_tdo: Sequence[object],
+    observed_pins: Optional[Mapping[str, Sequence[object]]] = None,
+) -> IntegrityResult:
     """Compare ``observed_tdo`` (one TDO value per program cycle) with the expected TDO on
-    every care cycle, naming the first mismatch of each failing test."""
+    every care cycle, and for a version 2 program ``observed_pins`` -- every output pin's
+    value per cycle, by :attr:`PinColumn.name` -- with what it expects of them, naming the
+    first mismatch of each failing test."""
     if len(observed_tdo) != len(program.cycles):
         raise TapIntegrityError(
             f"observed {len(observed_tdo)} TDO values for a {len(program.cycles)}-cycle program"
         )
+    outputs = [pin for pin in program.pins if pin.direction in ("output", "inout")]
+    seen_pins = dict(observed_pins or {})
+    for pin in outputs:
+        if len(seen_pins.get(pin.name, ())) != len(program.cycles):
+            raise TapIntegrityError(
+                f"the program expects output pin {pin.name!r}: give its value in every one of "
+                f"the {len(program.cycles)} cycles (observed_pins)"
+            )
+
+    def value_of(seen: object) -> int:
+        return int(seen) if isinstance(seen, int) and seen in (0, 1) else -1
+
     failures: list[IntegrityFailure] = []
     failed: set[str] = set()
     compared = 0
     for index, (cycle, seen) in enumerate(zip(program.cycles, observed_tdo)):
-        if not cycle.care:
-            continue
-        compared += 1
-        value = int(seen) if isinstance(seen, int) and seen in (0, 1) else -1
-        if value != cycle.tdo and cycle.test not in failed:
-            failed.add(cycle.test)
-            failures.append(IntegrityFailure(cycle.test, index, cycle.tdo, value))
+        checks = [("tdo", cycle.tdo, seen)] if cycle.care else []
+        checks += [
+            (pin.name, int(pin.value[index]), seen_pins[pin.name][index])
+            for pin in outputs
+            if pin.care[index] == "1"
+        ]
+        for name, expected, got in checks:
+            compared += 1
+            value = value_of(got)
+            if value != expected and cycle.test not in failed:
+                failed.add(cycle.test)
+                failures.append(IntegrityFailure(cycle.test, index, expected, value, name))
     return IntegrityResult(passed=not failures, compared=compared, failures=tuple(failures))
+
+
+def _check_boundary(
+    graph: PhysicalGraph, tap: TapConfig, boundary: Optional[BsrPlan]
+) -> None:
+    if boundary is None:
+        if tap.has_boundary:
+            raise TapIntegrityError("a TapConfig with has_boundary needs the boundary plan")
+        return
+    if not tap.has_boundary:
+        raise TapIntegrityError("a boundary plan needs TapConfig(has_boundary=True)")
+    if boundary.output_style != "two_state":
+        raise TapIntegrityError(
+            "the boundary program covers a two_state plan "
+            f"(build_bsr_plan(output_style='two_state')), not {boundary.output_style!r}"
+        )
+    if not boundary.cells:
+        raise TapIntegrityError("the boundary plan has no cells")
+    if graph.chain and tap.ijtag_access_opcode is None:
+        raise TapIntegrityError(
+            "beside a boundary register the IJTAG network is behind IJTAG_ACCESS: give its "
+            "ijtag_access_opcode"
+        )
+    if not graph.chain and tap.ijtag_access_opcode is not None:
+        raise TapIntegrityError(
+            "a boundary register without an IJTAG network has no IJTAG_ACCESS: pass "
+            "TapConfig(ijtag_access_opcode=None)"
+        )
+
+
+def _check_reset_pins(
+    boundary: Optional[BsrPlan], reset_pins: Optional[Mapping[str, int]]
+) -> dict[str, int]:
+    resets = dict(reset_pins or {})
+    if not resets:
+        return {}
+    if boundary is None:
+        raise TapIntegrityError("reset_pins are boundary pins: pass the boundary plan")
+    inputs = {c.port_name for c in boundary.cells if c.function is BsrFunction.INPUT}
+    unknown = sorted(set(resets) - inputs)
+    if unknown:
+        raise TapIntegrityError(
+            f"reset_pins {', '.join(unknown)}: not an input cell of the boundary plan"
+        )
+    for name, level in resets.items():
+        if level not in (0, 1):
+            raise TapIntegrityError(f"reset_pins {name!r}: the asserting level is 0 or 1")
+    return resets
+
+
+def _driven_cells(plan: BsrPlan) -> list:
+    """The cells whose pins the program drives, in chain order: a column each. An inout's
+    pad is driven (by the tester) wherever the register has released it."""
+    return [
+        c
+        for c in plan.cells
+        if c.function in (BsrFunction.INPUT, BsrFunction.CLOCK, BsrFunction.BIDIR)
+    ]
+
+
+class _Script:
+    """A boundary test's raw TCK cycles, with the input pins' values for each."""
+
+    def __init__(self, inputs: int) -> None:
+        self._cycles: list[tuple[int, int, int]] = []
+        self._pins: list[tuple[int, ...]] = []
+        self._drive: tuple[int, ...] = (0,) * inputs
+
+    def drive(self, values: Sequence[int]) -> None:
+        self._drive = tuple(values)
+
+    def raw(self, pairs: Iterable[tuple[int, int]]) -> None:
+        for tms, tdi in pairs:
+            self._cycles.append((tms, tdi, 1))
+            self._pins.append(self._drive)
+
+    def reset(self) -> None:
+        for cycle in TRST_LEAD_IN:
+            self._cycles.append(cycle)
+            self._pins.append(self._drive)
+
+    def test(self, name: str) -> IntegrityTest:
+        return IntegrityTest(name, tuple(self._cycles), (), tuple(self._pins))
+
+
+def _boundary_tests(
+    graph: PhysicalGraph,
+    tap: TapConfig,
+    plan: BsrPlan,
+    margin: int,
+    resets: Mapping[str, int],
+) -> list[IntegrityTest]:
+    """The two-state boundary register's tests (see the module docstring), as raw TCK
+    sequences. A shift's first bit ends in the last cell, nearest TDO."""
+    ir_width = tap.ir_width
+    count = len(plan.cells)
+    driven = _driven_cells(plan)
+    clocks = [c for c in driven if c.function is BsrFunction.CLOCK]
+    data_pins = [
+        c for c in driven
+        if c.function in (BsrFunction.INPUT, BsrFunction.BIDIR) and c.port_name not in resets
+    ]
+    # The cells whose pins the register drives under EXTEST: outputs, and an inout's data
+    # cell, whose control cell must hold 1 (load) for the register to drive the pad.
+    outputs = [
+        i
+        for i, c in enumerate(plan.cells)
+        if c.function in (BsrFunction.OUTPUT2, BsrFunction.BIDIR)
+    ]
+    controls = [c.disable_cell_index for c in plan.cells if c.function is BsrFunction.BIDIR]
+    p = [(k + 1) % 2 for k in range(len(data_pins))]  # 1010...
+    q = [(k + 1) % 2 for k in range(len(outputs))]
+    not_p, not_q = [1 - v for v in p], [1 - v for v in q]
+    zeros_in, ones_in = [0] * len(data_pins), [1] * len(data_pins)
+    zeros_out, ones_out = [0] * len(outputs), [1] * len(outputs)
+
+    def pins(values: Sequence[int], clock: int = 0, asserted: bool = False) -> list[int]:
+        """A drive vector: ``values`` on the data pins, ``clock`` on every clock, and
+        the reset pins asserted or released."""
+        left = iter(values)
+        vector = []
+        for cell in driven:
+            if cell.function is BsrFunction.CLOCK:
+                vector.append(clock)
+            elif cell.port_name in resets:
+                level = resets[cell.port_name]
+                vector.append(level if asserted else 1 - level)
+            else:
+                vector.append(next(left))
+        return vector
+
+    def load(values: Sequence[int]) -> int:
+        """TDI value that leaves ``values`` in the output cells' shift bits. An inout's
+        control cell holds 1 -- the register drives its pad -- unless every value is 0,
+        which releases the pads."""
+        cells = [0] * count
+        for index, value in zip(outputs, values):
+            cells[index] = value
+        for index in controls:
+            cells[index] = int(any(values))
+        return bits_to_int(list(reversed(cells)))
+
+    def ir(script: _Script, opcode: int) -> None:
+        script.raw(_ir_load(opcode, ir_width))
+
+    def dr(script: _Script, bits: int, tdi: int) -> None:
+        script.raw(_dr_scan_cycles(bits, tdi))
+
+    length = count + margin
+    sentinel = default_sentinel_pattern(length)
+    tests = []
+
+    # SAMPLE captures every input pin; the length shows in the sentinel coming back.
+    s = _Script(len(driven))
+    s.drive(pins(p))
+    ir(s, OPCODE_SAMPLE_PRELOAD)
+    dr(s, length, sentinel)
+    s.drive(pins(not_p))
+    dr(s, length, sentinel)
+    tests.append(s.test("boundary_sample"))
+
+    # PRELOAD then EXTEST: the pins show the update stages, which the outputs capture back,
+    # while the input cells capture the pins.
+    s = _Script(len(driven))
+    s.drive(pins(p))
+    ir(s, OPCODE_SAMPLE_PRELOAD)
+    dr(s, count, load(q))
+    ir(s, OPCODE_EXTEST)
+    s.drive(pins(not_p))
+    dr(s, count, load(not_q))
+    s.drive(pins(p))
+    dr(s, count, load(zeros_out))
+    dr(s, count, load(ones_out))
+    s.drive(pins(ones_in))
+    dr(s, count, load(zeros_out))
+    if controls:
+        dr(s, count, load(zeros_out))  # the pads were released: the tester drives them 1
+    s.drive(pins(zeros_in))
+    dr(s, length, sentinel)
+    tests.append(s.test("boundary_extest"))
+
+    # Scans under every other instruction leave what PRELOAD set: the register's capture
+    # and update are the instruction's.
+    s = _Script(len(driven))
+    s.drive(pins(p))
+    ir(s, OPCODE_SAMPLE_PRELOAD)
+    dr(s, count, load(q))
+    if tap.has_idcode:
+        ir(s, OPCODE_IDCODE)
+        bits = max(length, 32)
+        dr(s, bits, (1 << bits) - 1)
+    ir(s, bypass_opcode(ir_width))
+    dr(s, length, (1 << length) - 1)
+    if graph.chain:
+        # All zeros: whatever is open in the network closes, and the only WRITE registers
+        # that commit, always-on ones at the top level, commit 0.
+        ir(s, tap.network_opcode())
+        widths = sum(i.width for i in iter_instruments(graph.chain))
+        bits = length + widths + 4 * len(_probe_targets(graph.chain))
+        dr(s, bits, 0)
+    ir(s, OPCODE_EXTEST)
+    s.raw([(0, 0), (0, 0)])
+    dr(s, count, load(q))
+    tests.append(s.test("boundary_isolation"))
+
+    # A scan paused in the middle of the register and resumed.
+    s = _Script(len(driven))
+    s.drive(pins(p))
+    ir(s, OPCODE_EXTEST)
+    data = bits_from_int(load(not_q), count)
+    half = max(1, count // 2)
+    s.raw(_TO_SHIFT_DR)
+    s.raw(_shift_cycles(data[:half]))
+    s.raw(_PAUSE_AND_RESUME)
+    if data[half:]:
+        s.raw(_shift_cycles(data[half:]))
+    s.raw(_EXIT1_TO_IDLE)
+    dr(s, count, load(zeros_out))
+    tests.append(s.test("boundary_hold"))
+
+    # TRST clears the update stages: EXTEST drives 0 until a PRELOAD.
+    s = _Script(len(driven))
+    s.drive(pins(p))
+    ir(s, OPCODE_SAMPLE_PRELOAD)
+    dr(s, count, load(ones_out))
+    ir(s, OPCODE_EXTEST)
+    s.raw([(0, 0), (0, 0)])
+    s.reset()
+    ir(s, OPCODE_EXTEST)
+    s.raw([(0, 0), (0, 0)])
+    dr(s, count, load(zeros_out))
+    tests.append(s.test("boundary_reset"))
+
+    # The clock and reset pins, last: the chip reset clears what the network holds. The
+    # resets stay asserted while the clocks move, so the design is never clocked.
+    if clocks or resets:
+        s = _Script(len(driven))
+        s.drive(pins(p))
+        ir(s, OPCODE_SAMPLE_PRELOAD)
+        s.drive(pins(p, asserted=True))
+        dr(s, count, load(zeros_out))
+        if clocks:
+            s.drive(pins(p, clock=1, asserted=True))
+            dr(s, count, load(zeros_out))
+            s.drive(pins(p, asserted=True))
+            s.raw([(0, 0), (0, 0)])  # the clocks fall, still reset
+        s.drive(pins(p))
+        dr(s, count, load(zeros_out))
+        tests.append(s.test("boundary_clock_reset"))
+    return tests
 
 
 def _live_instruments(
@@ -779,30 +1177,154 @@ def _integrity_tests(
     return tests
 
 
+class _Pins:
+    """The pin columns of a boundary design's program, built cycle by cycle: the input
+    pins as driven, each output pin's value where both lockstep boundary models agree
+    that EXTEST drives it, and each inout pad's: driven by the tester under EXTEST while the
+    register has released it (the drive vector's value for it), else checked against the
+    value the register drives."""
+
+    def __init__(
+        self,
+        plan: BsrPlan,
+        registers: Sequence[TwoStateBoundaryRegister],
+        resets: Mapping[str, int],
+    ) -> None:
+        self.plan = plan
+        self.registers = list(registers)
+        self.inputs = _driven_cells(plan)
+        self.index_of = [plan.cells.index(c) for c in self.inputs]
+        self.pads = {k for k, c in enumerate(self.inputs) if c.function is BsrFunction.BIDIR}
+        self.pad_drive: dict[int, list[str]] = {k: [] for k in self.pads}
+        self.pad_care: dict[int, list[str]] = {k: [] for k in self.pads}
+        self.outputs = [
+            i for i, c in enumerate(plan.cells) if c.function is BsrFunction.OUTPUT2
+        ]
+        self.driven: list[list[str]] = [[] for _ in self.inputs]
+        self.values: list[list[str]] = [[] for _ in self.outputs]
+        self.cares: list[list[str]] = [[] for _ in self.outputs]
+        # A pin no test drives idles: 0, or released for a reset.
+        self.asserted = {
+            i: resets[c.port_name]
+            for i, c in enumerate(self.inputs)
+            if c.port_name in resets
+        }
+        self.idle = [
+            1 - self.asserted[i] if i in self.asserted else 0
+            for i in range(len(self.inputs))
+        ]
+
+    def cycle(
+        self, drive: Sequence[int], models: Sequence[TapModel], trst_n: int = 1
+    ) -> None:
+        """One TCK period, before its rising edge: ``drive`` the input pins and the pads,
+        and record what the outputs read. The resets are asserted while TRST is."""
+        values = list(drive) if drive else list(self.idle)
+        if not trst_n:
+            for index, level in self.asserted.items():
+                values[index] = level
+        extest = models[0].instruction is Instruction.EXTEST
+        for k, (column, cell, value) in enumerate(zip(self.driven, self.inputs, values)):
+            if k not in self.pads:
+                column.append(str(value))
+                for register in self.registers:
+                    register.set_pin(cell.port_name, cell.bit, value)
+                continue
+            index = self.index_of[k]
+            chip = self.registers[0].drives(index, extest=extest)
+            if chip != self.registers[1].drives(index, extest=extest):
+                raise TapIntegrityError(
+                    f"the boundary models disagree on whether pad {cell.port_name!r} is driven"
+                )
+            # Outside EXTEST the design drives the pad, which the models don't know: the tester
+            # leaves it alone. Under EXTEST it drives the pad the register has released.
+            tester = extest and not chip
+            for register in self.registers:
+                register.set_pad(cell.port_name, cell.bit, value if tester else None)
+            driven = str(value) if tester else "0"
+            if chip:
+                driven = str(self.registers[0].pin_value(index, extest=extest))
+            column.append(driven)
+            self.pad_drive[k].append("1" if tester else "0")
+            self.pad_care[k].append("1" if chip else "0")
+        for value_column, care_column, index in zip(self.values, self.cares, self.outputs):
+            low, high = (r.pin_value(index, extest=extest) for r in self.registers)
+            care = extest and low == high
+            value_column.append(str(low) if care else "0")
+            care_column.append("1" if care else "0")
+
+    def columns(self) -> tuple[PinColumn, ...]:
+        inputs = tuple(
+            PinColumn(c.port_name, c.bit, "input", "".join(column))
+            for k, (c, column) in enumerate(zip(self.inputs, self.driven))
+            if k not in self.pads
+        )
+        pads = tuple(
+            PinColumn(
+                self.inputs[k].port_name,
+                self.inputs[k].bit,
+                "inout",
+                "".join(self.driven[k]),
+                "".join(self.pad_care[k]),
+                "".join(self.pad_drive[k]),
+            )
+            for k in sorted(self.pads)
+        )
+        outputs = tuple(
+            PinColumn(
+                self.plan.cells[index].port_name,
+                self.plan.cells[index].bit,
+                "output",
+                "".join(values),
+                "".join(cares),
+            )
+            for index, values, cares in zip(self.outputs, self.values, self.cares)
+        )
+        return inputs + outputs + pads
+
+
 def _expected_cycles(
     tests: Sequence[IntegrityTest],
     tap: TapConfig,
     low: PhysicalGraph,
     high: PhysicalGraph,
-) -> list[TckCycle]:
-    """Step two lockstep models (live instruments capturing all 0s / all 1s) through every
-    test, one TCK cycle at a time. Also checks each PDL read expectation against them."""
+    boundary: Optional[BsrPlan] = None,
+    resets: Optional[Mapping[str, int]] = None,
+) -> tuple[list[TckCycle], tuple[PinColumn, ...]]:
+    """Step two lockstep models (live instruments capturing all 0s / all 1s, and the
+    design driving its boundary outputs 0 / 1) through every test, one TCK cycle at a time.
+    Also checks each PDL read expectation against them."""
     pairs = []
-    for graph in (low, high):
+    registers: list[TwoStateBoundaryRegister] = []
+    for graph, core in ((low, 0), (high, 1)):
         model = tap.model()
         network = SibNetworkRegister(graph)
         model.register_data_register(model.network_instruction, network)
         if graph.chain and tap.ijtag_access_opcode is None:
             model.register_data_register(Instruction.SAMPLE_PRELOAD, _NetworkTail(network))
+        if boundary is not None:
+            register = TwoStateBoundaryRegister(boundary, core=core)
+            model.register_data_register(Instruction.EXTEST, register.view(extest=True))
+            model.register_data_register(
+                Instruction.SAMPLE_PRELOAD, register.view(extest=False)
+            )
+            registers.append(register)
         pairs.append((model, network))
 
+    pins = None if boundary is None else _Pins(boundary, registers, resets or {})
+    models = [model for model, _network in pairs]
     cycles: list[TckCycle] = []
     for test in tests:
-        for tms, tdi, trst_n in test.lead_in:
+        for position, (tms, tdi, trst_n) in enumerate(test.lead_in):
             if not trst_n:
                 for model, network in pairs:
                     model.reset()
                     network.reset()
+                for register in registers:
+                    register.reset()
+            if pins is not None:
+                pins.cycle(test.pins[position] if test.pins else (), models, trst_n)
+            if not trst_n:
                 cycles.append(TckCycle(tms, tdi, 0, False, 0, False, test.name))
             else:
                 cycles.append(_tick(pairs, tms, tdi, test.name))
@@ -810,9 +1332,11 @@ def _expected_cycles(
             raise TapIntegrityError(f"test {test.name!r} does not start in Run-Test/Idle")
         first = len(cycles)
         for tms, tdi in to_cycles(list(test.ops)):
+            if pins is not None:
+                pins.cycle((), models)
             cycles.append(_tick(pairs, tms, tdi, test.name))
         _check_reads(test, cycles[first:])
-    return cycles
+    return cycles, () if pins is None else pins.columns()
 
 
 def _tick(pairs: list, tms: int, tdi: int, test: str) -> TckCycle:
