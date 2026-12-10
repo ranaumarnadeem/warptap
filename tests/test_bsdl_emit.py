@@ -20,7 +20,8 @@ around (the same discipline as the PDL-emit tests):
   good from bad. ``strace`` shows it opening the file and then reading stdin, and ``gdb`` puts
   the crash in ``bsdl2jtag``'s own ``main`` on the error path. Building upstream UrJTAG (last
   commit 2022) needs ``autopoint``, ``libtool`` and ``gettext``, which need root here; read from
-  its source, its ``bsdl test`` checks syntax only.
+  its source, its ``bsdl test`` checks syntax only. nixpkgs' build of 2021.03 does work:
+  ``test_bsdl_network_register.py`` uses it when ``WARPTAP_URJTAG_CMD`` names it.
 - *bsdl-parser* 0.1.1 (PyPI, cyrozap's grammar), installed in a throwaway Python 3.12 venv and run:
   its ``bsdl2json`` fails to import -- ``grako`` 3.99.9 does ``from collections import Mapping``,
   removed in Python 3.10. Its grammar also makes the boundary register mandatory.

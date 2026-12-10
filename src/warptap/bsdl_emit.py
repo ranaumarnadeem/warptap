@@ -29,8 +29,25 @@ instruction of its own, IJTAG_ACCESS, at ``ijtag_access_opcode``
 default (pass it the opcode the TAP was inserted with, if another): ``REGISTER_ACCESS`` gives
 EXTEST, SAMPLE and PRELOAD the BYPASS register, which is what they select in that TAP. A tool that
 holds those three to the boundary register will object; there is none to give them, and the
-``DESIGN_WARNING`` says so. The network's length depends on SIB state, so it cannot be declared
-as a fixed-length ``REGISTER_ACCESS`` entry and is deliberately not.
+``DESIGN_WARNING`` says so.
+
+**The network's register.** Given the graph (``to_bsdl(..., network=graph)``), ``REGISTER_ACCESS``
+also has ``IJTAG_NETWORK[<n>] (IJTAG_ACCESS)``, ``n`` being the network's length after a reset,
+all SIBs closed. Opening a SIB makes the network longer, which a BSDL register of one length can't
+say: the ``DESIGN_WARNING`` does, and the ICL describes the rest. Without the graph there is no
+entry. The choices, and what they rest on (IEEE 1149.1 itself was not read):
+
+- *The reset length*: Zadegan et al., "Reusing and Retargeting On-Chip Instrument Access
+  Procedures in IEEE P1687" (2012), says BSDL can describe only the first level of a SIB network
+  and sets the register of the instruction that selects it to the length of that initial path.
+- *No entry*: ``REGISTER_ACCESS`` is optional in a BSDL file (ASSET InterTech's overview), but a
+  comment in Xilinx's Spartan-6 BSDL, quoted there, tells a designer whose USER instruction isn't
+  private to define its register in ``REGISTER_ACCESS``, and UrJTAG 2021.03 drops an instruction
+  that has none. What 1149.1 has a reader assume for one is not known here.
+- *INSTRUCTION_PRIVATE*: for instructions that only the component's manufacturer should use. This
+  one is for whoever has the ICL, and UrJTAG still drops it when it has no register.
+- *1149.1-2013's segmented registers* can describe a length that varies, but need a 2013 file;
+  this one is ``STD_1149_1_2001``, the version the ICL AccessLink names.
 
 **EXTEST.** A TAP inserted with ``ijtag_access_opcode=None`` selects the network with EXTEST
 instead; pass ``to_bsdl`` the same ``None``. ``rtl/tap_core.v`` presents the SIB chain's tail
@@ -77,6 +94,8 @@ from typing import Any, List
 
 from warptap.bsr_plan import BsrCell, BsrFunction, BsrPlan, BsrPort
 from warptap.errors import WarptapError
+from warptap.icl_model import PhysicalGraph, validate_physical_graph
+from warptap.sib_model import SibNetworkRegister
 from warptap.tap_model import (
     CAPTURE_IR_PATTERN,
     DEFAULT_IR_WIDTH,
@@ -103,6 +122,9 @@ NETWORK_ACCESS_BSDL_INSTRUCTION = NETWORK_ACCESS_INSTRUCTION.value
 IJTAG_ACCESS_BSDL_INSTRUCTION = Instruction.IJTAG_ACCESS.value
 """The name the network's instruction has in a TAP built with an ``ijtag_access_opcode``, as
 warptap inserts it by default: what the ICL ``AccessLink`` names by default."""
+
+IJTAG_NETWORK_BSDL_REGISTER = "IJTAG_NETWORK"
+"""The register ``REGISTER_ACCESS`` gives IJTAG_ACCESS when ``to_bsdl`` is given the network."""
 
 # to_bsdl's ijtag_access_opcode default: OPCODE_IJTAG_ACCESS without a boundary register, None
 # with one. A value no caller passes, so an opcode given together with a boundary is still refused.
@@ -179,7 +201,10 @@ def _tdo_warning(tdo_drive: str) -> str:
 
 
 def _design_warning(
-    placeholder_idcode: bool, ijtag_access_opcode: int | None, tdo_drive: str
+    placeholder_idcode: bool,
+    ijtag_access_opcode: int | None,
+    tdo_drive: str,
+    network_length: int | None,
 ) -> str:
     """Everything a reader of this BSDL must know that the standard attributes can't say. Built
     from the same constants as the attributes above it so the two can't disagree."""
@@ -198,10 +223,18 @@ def _design_warning(
         )
     else:
         ijtag = _bits(ijtag_access_opcode, ir_width)
+        if network_length is None:
+            length = "Its length depends on SIB state, so it is not declared in REGISTER_ACCESS. "
+        else:
+            length = (
+                f"REGISTER_ACCESS gives its length after a reset, {network_length}, as "
+                f"{IJTAG_NETWORK_BSDL_REGISTER}: what is shifted in can open SIBs, and the "
+                "register is then longer until they close again, so scan it only with the ICL. "
+            )
         routing = (
             f"{IJTAG_ACCESS_BSDL_INSTRUCTION} ({ijtag}) selects the IEEE 1687 IJTAG network (the "
             "SIB chain) described by the companion ICL AccessLink: load it to reach that "
-            "network. Its length depends on SIB state, so it is not declared in REGISTER_ACCESS. "
+            f"network. {length}"
             f"With no boundary register, EXTEST ({extest}) and SAMPLE/PRELOAD ({sample_preload}) "
             "select the 1-bit BYPASS register, as REGISTER_ACCESS states, so a board-level "
             "EXTEST leaves the network untouched. "
@@ -330,6 +363,7 @@ def to_bsdl(
     ijtag_access_opcode: int | None = _DEFAULT_OPCODE,
     tdo_drive: str = DEFAULT_TDO_DRIVE,
     boundary: BsrPlan | None = None,
+    network: PhysicalGraph | None = None,
 ) -> str:
     """Render the BSDL for the TAP warptap inserts, as the entity ``entity_name`` (use the same
     string passed to ``to_icl`` as its ``BSDLEntity`` -- the real top module's name).
@@ -370,6 +404,14 @@ def to_bsdl(
     name that isn't a valid BSDL/VHDL identifier or clashes with a TAP pin (``bus`` is a VHDL
     reserved word, for instance), or a cell naming a port the plan doesn't list.
 
+    ``network`` is the graph of the network the design was inserted with. With it,
+    ``REGISTER_ACCESS`` gives IJTAG_ACCESS a register, ``IJTAG_NETWORK[<n>]``, ``n`` being the
+    network's length after a reset, and the ``DESIGN_WARNING`` says it grows as SIBs open (see the
+    module docstring). Without it, IJTAG_ACCESS is declared with no register, which some tools
+    drop (UrJTAG does). Raises :class:`BsdlEmitError` for an empty network, and when
+    IJTAG_ACCESS isn't declared (``ijtag_access_opcode=None``, or ``boundary``); an invalid graph
+    raises :class:`~warptap.icl_model.ICLModelError`.
+
     See the module docstring for the two kinds of file and what checks each."""
     if ijtag_access_opcode is _DEFAULT_OPCODE:
         ijtag_access_opcode = OPCODE_IJTAG_ACCESS if boundary is None else None
@@ -398,6 +440,20 @@ def to_bsdl(
 
     if boundary is not None:
         _check_boundary(boundary, ijtag_access_opcode)
+
+    network_length: int | None = None
+    if network is not None:
+        if ijtag_access_opcode is None:
+            raise BsdlEmitError(
+                "network gives IJTAG_ACCESS its register, and this BSDL declares no IJTAG_ACCESS "
+                "(ijtag_access_opcode=None, or a boundary register): leave network out"
+            )
+        validate_physical_graph(network)
+        # The model, not sib_layout with nothing open: a mux arm claiming value 0 is selected at
+        # reset, and the model follows the RTL there.
+        network_length = SibNetworkRegister(network).live_bit_length()
+        if network_length == 0:
+            raise BsdlEmitError("the network is empty: IJTAG_ACCESS has no register to declare")
 
     name = entity_name
     ir_width = DEFAULT_IR_WIDTH
@@ -442,6 +498,10 @@ def to_bsdl(
         opcode_entries.append((IJTAG_ACCESS_BSDL_INSTRUCTION, ijtag_access_opcode))
         # What they select in that TAP: there is no boundary register.
         register_entries.append("BYPASS (EXTEST, SAMPLE, PRELOAD)")
+        if network_length is not None:
+            register_entries.append(
+                f"{IJTAG_NETWORK_BSDL_REGISTER}[{network_length}] ({IJTAG_ACCESS_BSDL_INSTRUCTION})"
+            )
     name_width = max(len(n) for n, _ in opcode_entries)
     opcode_lines = [
         f'    "{n.ljust(name_width)} ({_bits(op, ir_width)}){"," if i < len(opcode_entries) - 1 else ""}"'
@@ -455,7 +515,9 @@ def to_bsdl(
 
     if boundary is None:
         title = "-- BSDL for the IEEE 1149.1 TAP inserted by warptap (TAP only; no boundary register)."
-        warning = _design_warning(placeholder_idcode, ijtag_access_opcode, tdo_drive)
+        warning = _design_warning(
+            placeholder_idcode, ijtag_access_opcode, tdo_drive, network_length
+        )
         boundary_lines: List[str] = []
     else:
         title = "-- BSDL for the IEEE 1149.1 TAP and boundary-scan register inserted by warptap."
@@ -532,6 +594,7 @@ def to_bsdl(
 __all__ = [
     "BsdlEmitError",
     "IJTAG_ACCESS_BSDL_INSTRUCTION",
+    "IJTAG_NETWORK_BSDL_REGISTER",
     "NETWORK_ACCESS_BSDL_INSTRUCTION",
     "to_bsdl",
 ]
