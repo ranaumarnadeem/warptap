@@ -54,6 +54,8 @@ class Bsdl:
     end_name: str = ""
     # Each port's declared bit numbers, left to right; [] for a ``bit`` port.
     port_bits: Dict[str, List[int]] = field(default_factory=dict)
+    # The length REGISTER_ACCESS gives each register it names with one: ``B[3] (z)`` -> 3.
+    register_lengths: Dict[str, int] = field(default_factory=dict)
     boundary_length: Optional[int] = None
     boundary_register: List[BoundaryCell] = field(default_factory=list)
 
@@ -67,9 +69,9 @@ def _joined_strings(value: str) -> str:
 
 
 def _entries(joined: str) -> Dict[str, List[str]]:
-    """``"A (x, y), B (z)"`` -> ``{"A": ["x", "y"], "B": ["z"]}``."""
+    """``"A (x, y), B[3] (z)"`` -> ``{"A": ["x", "y"], "B": ["z"]}``."""
     out: Dict[str, List[str]] = {}
-    for name, body in re.findall(r"(\w+)\s*\(([^)]*)\)", joined):
+    for name, body in re.findall(r"(\w+)(?:\[\d+\])?\s*\(([^)]*)\)", joined):
         out[name] = [part.strip() for part in body.split(",")]
     return out
 
@@ -162,6 +164,12 @@ def parse_bsdl(text: str) -> Bsdl:
         instruction_capture=_joined_strings(entity_attr("INSTRUCTION_CAPTURE")),
         idcode_register=_joined_strings(entity_attr("IDCODE_REGISTER")),
         register_access=_entries(_joined_strings(entity_attr("REGISTER_ACCESS"))),
+        register_lengths={
+            name: int(length)
+            for name, length in re.findall(
+                r"(\w+)\[(\d+)\]", _joined_strings(entity_attr("REGISTER_ACCESS"))
+            )
+        },
         tap_scan=tap_scan,
         tap_scan_clock=(float(clock.group(1)), clock.group(2)),
         design_warning=_joined_strings(entity_attr("DESIGN_WARNING")),
