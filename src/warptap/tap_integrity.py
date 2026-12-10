@@ -524,8 +524,10 @@ def _sibs_outside_muxes(chain: tuple) -> list[str]:
 
 def _opened(graph: PhysicalGraph, target: Union[frozenset, dict]) -> dict:
     """What's physically open once ``target`` is reached from an all-closed network: the
-    target plus its ancestors."""
-    return dict(stage_open_sequence(graph, target)[-1])
+    target plus its ancestors. Nothing for a mux arm claiming value 0 that needs no ancestor
+    opened: it is selected with the network all closed."""
+    rounds = stage_open_sequence(graph, target)
+    return dict(rounds[-1]) if rounds else {}
 
 
 def _close_all(graph: PhysicalGraph, opened: Union[frozenset, dict]) -> list[_IrOp]:

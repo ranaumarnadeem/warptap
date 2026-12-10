@@ -74,10 +74,8 @@ module scan_mux_cell #(
     input  wire            tck,
     input  wire            trst_n
 );
-    reg [SEL_WIDTH-1:0] shift_ff, po;   // resets to 0 -- value 0 is never a modeled arm (an
-                                          // unmatched po is always implicit bypass), the same
-                                          // hardware-guaranteed-safe-default sib_cell.v's own
-                                          // po=0-means-closed already relies on.
+    reg [SEL_WIDTH-1:0] shift_ff, po;   // resets to 0: bypass unless an arm claims value 0, which is
+                                          // then selected after a reset
 
     // arm_match_old[k]/arm_match_new[k]: does po/shift_ff decode to arm k. At most one bit of
     // each is ever set (icl_model.validate_physical_graph guarantees every arm's value is

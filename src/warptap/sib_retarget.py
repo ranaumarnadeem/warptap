@@ -207,6 +207,9 @@ def stage_open_sequence(
     what stays open: its held values give a WRITE register left open this way its committed
     value back on every scan through it. No caller needs the rest reset.
 
+    A mux ``currently_open`` doesn't name is at value 0, as after a reset, so an arm claiming
+    value 0 takes no round to reach: ``{mux: 0}`` from an all-closed network gives ``[]``.
+
     Also correct for closing: a currently-open slot that isn't in the final required set is
     simply never included at any round (closing has no physical-existence constraint, unlike
     opening), so it's closed/bypassed as early as whatever round is actually returned first.
@@ -235,17 +238,22 @@ def stage_open_sequence(
     for path in paths.values():
         for depth, step in enumerate(path, start=1):
             depth_and_value_of[step.name] = (depth, step.value)
-    max_depth = max(depth for depth, _value in depth_and_value_of.values())
 
     current_map = _normalize_open(currently_open)
+    # A slot no map names is at 0: a closed SIB, or a mux at value 0.
     mismatched_depths = [
         depth for name, (depth, value) in depth_and_value_of.items()
-        if current_map.get(name) != value
+        if current_map.get(name, 0) != value
     ]
     if not mismatched_depths:
         return []
     first_new_depth = min(mismatched_depths)
+    # A mux wanted at 0 below the last slot that has to change is there already: the rounds that
+    # reach it leave it at 0, so it needs no round of its own.
+    last_depth = max(
+        mismatched_depths + [depth for depth, value in depth_and_value_of.values() if value]
+    )
     return [
         {name: value for name, (depth, value) in depth_and_value_of.items() if depth <= r}
-        for r in range(first_new_depth, max_depth + 1)
+        for r in range(first_new_depth, last_depth + 1)
     ]

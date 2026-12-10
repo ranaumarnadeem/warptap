@@ -287,8 +287,8 @@ def test_scan_mux_with_a_nested_arm_recurses_like_a_hierarchy_sib():
         arms=(ScanArm(values=(0,), nested=(inner,)), _leaf_arm(1, "b", width=1)),
     )
     graph = PhysicalGraph(chain=(mux,))
-    assert layout_bit_length(graph, {}) == 1  # bypass: just the select bit
     assert layout_bit_length(graph, {"mux_a": 0}) == 1 + 1  # arm0 matched, sib_inner still closed
+    assert layout_bit_length(graph, {}) == 1 + 1  # the same: a mux not named is at value 0
     opened = {"mux_a": 0, "sib_inner": 1}
     assert layout_bit_length(graph, opened) == 1 + (3 + 1)  # sib_inner open too: its full width
     bits = compose_bits(graph, opened, opened, target_sib="sib_inner", payload_value=0b110)
