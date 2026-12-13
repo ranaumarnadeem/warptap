@@ -215,13 +215,22 @@ def _design_warning(
     ijtag_access_opcode: int | None,
     tdo_drive: str,
     network_length: int | None,
+    has_idcode: bool = True,
+    tdr: Any = None,
 ) -> str:
     """Everything a reader of this BSDL must know that the standard attributes can't say. Built
     from the same constants as the attributes above it so the two can't disagree."""
     ir_width = DEFAULT_IR_WIDTH
     extest = _bits(OPCODE_EXTEST, ir_width)
     sample_preload = _bits(OPCODE_SAMPLE_PRELOAD, ir_width)
-    if ijtag_access_opcode is None:
+    if tdr is not None:
+        routing = (
+            "Each user instruction selects its own data register between TDI and TDO, as "
+            "REGISTER_ACCESS states, with the length given there. There is no IEEE 1687 network. "
+            f"With no boundary register, EXTEST ({extest}) and SAMPLE/PRELOAD ({sample_preload}) "
+            "select the 1-bit BYPASS register, as REGISTER_ACCESS states. "
+        )
+    elif ijtag_access_opcode is None:
         routing = (
             f"{NETWORK_ACCESS_BSDL_INSTRUCTION} ({extest}) and SAMPLE/PRELOAD ({sample_preload}) "
             "do not select a boundary register: both put the tail of the IEEE 1687 IJTAG network "
@@ -253,8 +262,14 @@ def _design_warning(
         + _tdo_warning(tdo_drive)
         + _UPDATE_TIMING
         + (
+            ""
+            if has_idcode
+            else "This TAP has no IDCODE register: it resets to BYPASS, and IDCODE's opcode, "
+            "the Capture-IR pattern, selects BYPASS too. "
+        )
+        + (
             "The IDCODE value is a placeholder, not a registered manufacturer ID. "
-            if placeholder_idcode
+            if placeholder_idcode and has_idcode
             else ""
         )
         + f"PHYSICAL_PIN_MAP {_PHYSICAL_PIN_MAP} is a placeholder: no physical package is "
@@ -397,6 +412,8 @@ def to_bsdl(
     boundary: BsrPlan | None = None,
     network: PhysicalGraph | None = None,
     ijtag_network: bool = False,
+    has_idcode: bool = True,
+    tdr: Any = None,
 ) -> str:
     """Render the BSDL for the TAP warptap inserts, as the entity ``entity_name`` (use the same
     string passed to ``to_icl`` as its ``BSDLEntity`` -- the real top module's name).
@@ -451,7 +468,38 @@ def to_bsdl(
     (default :data:`~warptap.tap_model.OPCODE_IJTAG_ACCESS`). Without ``boundary`` it raises
     :class:`BsdlEmitError`.
 
+    ``has_idcode=False`` is a TAP inserted with ``has_idcode=False``: no IDCODE instruction, no
+    ``IDCODE_REGISTER``, and the ``DESIGN_WARNING`` says the TAP resets to BYPASS. Not with
+    ``boundary``.
+
+    ``tdr`` is the :class:`~warptap.tdr_access.TdrAccess` of a TAP inserted by
+    :func:`~warptap.tdr_access.insert_tdr_access`: each register's instruction is declared at its
+    opcode under its upper-cased name, ``REGISTER_ACCESS`` gives it its register,
+    ``NAME[<length>] (NAME)``, and EXTEST, SAMPLE and PRELOAD the BYPASS register. It takes the
+    IDCODE value from ``tdr``, and ``has_idcode`` must match it. Not with ``boundary``,
+    ``network`` or ``ijtag_access_opcode``.
+
     See the module docstring for the two kinds of file and what checks each."""
+    if tdr is not None:
+        if boundary is not None or network is not None or ijtag_access_opcode is not _DEFAULT_OPCODE:
+            raise BsdlEmitError(
+                "tdr describes a TAP of plain data registers: it has no boundary register, no "
+                "IJTAG network and no IJTAG_ACCESS, so leave boundary, network and "
+                "ijtag_access_opcode out"
+            )
+        if has_idcode != tdr.has_idcode:
+            raise BsdlEmitError(
+                f"has_idcode={has_idcode} but the TAP was inserted with has_idcode={tdr.has_idcode}"
+            )
+        if idcode_value not in (IDCODE_VALUE, tdr.idcode_value):
+            raise BsdlEmitError(
+                f"idcode_value {idcode_value:#x} isn't the one the TAP was inserted with "
+                f"({tdr.idcode_value:#x}): leave it out"
+            )
+        idcode_value = tdr.idcode_value
+        ijtag_access_opcode = None
+    if not has_idcode and boundary is not None:
+        raise BsdlEmitError("has_idcode=False is for a TAP-only file: insert_bsr always has IDCODE")
     if ijtag_network and boundary is None:
         raise BsdlEmitError(
             "ijtag_network is for a boundary-scan design with an IJTAG network: pass its "
@@ -464,7 +512,7 @@ def to_bsdl(
     if ijtag_network and ijtag_access_opcode is None:
         raise BsdlEmitError("ijtag_network needs the network's ijtag_access_opcode")
     check_tdo_drive(tdo_drive)
-    if problem := idcode_value_error(idcode_value):
+    if has_idcode and (problem := idcode_value_error(idcode_value)):
         raise BsdlEmitError(problem)
     if ijtag_access_opcode is not None and (
         problem := ijtag_access_opcode_error(ijtag_access_opcode)
@@ -532,14 +580,30 @@ def to_bsdl(
     manufacturer = (idcode_value >> 1) & 0x7FF
     required_one = idcode_value & 1
 
+    idcode_lines = [
+        f"  attribute IDCODE_REGISTER of {name} : entity is",
+        f'    "{_bits(version, 4)}" &{" " * 18}-- version',
+        f'    "{_bits(part, 16)}" &{" " * 6}-- part number',
+        f'    "{_bits(manufacturer, 11)}" &{" " * 11}-- manufacturer'
+        + (" (placeholder)" if placeholder_idcode else ""),
+        f'    "{_bits(required_one, 1)}";{" " * 22}-- required by IEEE 1149.1',
+        "",
+    ] if has_idcode else []
+
     opcode_entries = [
         ("EXTEST", OPCODE_EXTEST),
         ("SAMPLE", OPCODE_SAMPLE_PRELOAD),
         ("PRELOAD", OPCODE_SAMPLE_PRELOAD),
-        ("IDCODE", OPCODE_IDCODE),
+        *((("IDCODE", OPCODE_IDCODE),) if has_idcode else ()),
         ("BYPASS", bypass_opcode(ir_width)),
     ]
-    register_entries = ["DEVICE_ID (IDCODE)"]
+    register_entries = ["DEVICE_ID (IDCODE)"] if has_idcode else []
+    if tdr is not None:
+        register_entries.append("BYPASS (EXTEST, SAMPLE, PRELOAD)")
+        for register in tdr.registers:
+            upper = register.name.upper()
+            opcode_entries.append((upper, register.opcode))
+            register_entries.append(f"{upper}[{register.length}] ({upper})")
     if boundary is not None:
         register_entries.insert(0, "BOUNDARY (EXTEST, SAMPLE, PRELOAD)")
     if ijtag_access_opcode is not None:
@@ -565,7 +629,7 @@ def to_bsdl(
     if boundary is None:
         title = "-- BSDL for the IEEE 1149.1 TAP inserted by warptap (TAP only; no boundary register)."
         warning = _design_warning(
-            placeholder_idcode, ijtag_access_opcode, tdo_drive, network_length
+            placeholder_idcode, ijtag_access_opcode, tdo_drive, network_length, has_idcode, tdr
         )
         boundary_lines: List[str] = []
     else:
@@ -621,13 +685,7 @@ def to_bsdl(
         "",
         f'  attribute INSTRUCTION_CAPTURE of {name} : entity is "{_bits(CAPTURE_IR_PATTERN, ir_width)}";',
         "",
-        f"  attribute IDCODE_REGISTER of {name} : entity is",
-        f'    "{_bits(version, 4)}" &{" " * 18}-- version',
-        f'    "{_bits(part, 16)}" &{" " * 6}-- part number',
-        f'    "{_bits(manufacturer, 11)}" &{" " * 11}-- manufacturer'
-        + (" (placeholder)" if placeholder_idcode else ""),
-        f'    "{_bits(required_one, 1)}";{" " * 22}-- required by IEEE 1149.1',
-        "",
+        *idcode_lines,
         f"  attribute REGISTER_ACCESS of {name} : entity is",
         " &\n".join(register_lines) + ";",
         "",
