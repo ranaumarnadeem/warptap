@@ -52,6 +52,7 @@ def insert_test_access(
     chip_reset_active_low: bool = True,
     ijtag_access_opcode: int | None = OPCODE_IJTAG_ACCESS,
     tdo_drive: str = DEFAULT_TDO_DRIVE,
+    has_idcode: bool = True,
 ) -> Tuple[str, PhysicalGraph, ModuleInstance]:
     """Ingest ``sources``, build the SIB/instrument network ``specs`` describes, insert it into
     ``top_module``, and return the synthesizable inserted Verilog text plus the
@@ -103,7 +104,7 @@ def insert_test_access(
     ValueError before anything is ingested. Give :func:`~warptap.bsdl_emit.to_bsdl` the same value.
     """
     check_tdo_drive(tdo_drive)
-    if problem := idcode_value_error(idcode_value):
+    if has_idcode and (problem := idcode_value_error(idcode_value)):
         raise SibInsertError(problem)
     if ijtag_access_opcode is not None and (
         problem := ijtag_access_opcode_error(ijtag_access_opcode)
@@ -126,6 +127,7 @@ def insert_test_access(
         chip_reset_active_low=chip_reset_active_low,
         ijtag_access_opcode=ijtag_access_opcode,
         tdo_drive=tdo_drive,
+        has_idcode=has_idcode,
     )
     inserted_verilog = write_verilog_from_json(
         netlist.to_json(), yosys_command=yosys_command
