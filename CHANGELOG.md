@@ -5,6 +5,25 @@ implementation stage.
 
 ## [Unreleased]
 
+### Added
+
+- **Plain JTAG data registers, for chips short of area** (`insert_tdr_access`, `TdrSpec`): each
+  register gets an instruction of its own that puts its instrument cells between TDI and TDO,
+  with no SIB and no IJTAG network. Up to 12 registers (`0011` to `1110`; a register without an
+  `opcode` gets the lowest free one). EXTEST and SAMPLE/PRELOAD select BYPASS. The TAP is
+  `rtl/tap_core_tdr.v`. The returned `TdrAccess` gives the `tap_ir` ops (`select`, `write`,
+  `read`), the bit order (`layout`, `dr_value`) and a model; `to_bsdl(..., tdr=access)` declares
+  each instruction and its register (`MBIST1[4] (MBIST1)`). No ICL or PDL for this TAP.
+- **`has_idcode=False`** on `insert_tdr_access`, `insert_test_access`, `insert_sib_network` and
+  `to_bsdl`: no IDCODE register, the TAP resets to BYPASS, and the BSDL has no IDCODE instruction
+  or `IDCODE_REGISTER`. The TAP goes from 352 to 162 Yosys generic cells. See the new guide page,
+  [Plain JTAG for small chips](guide/plain-jtag.md), for the area of each mode.
+
+### Changed
+
+- `tests/bsdl_reader.py` reads a file without `IDCODE_REGISTER`, which IEEE 1149.1 makes
+  optional.
+
 ## [0.0.8] - 2026-12-10
 
 ### Behavior changes

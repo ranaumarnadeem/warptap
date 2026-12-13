@@ -47,6 +47,7 @@ nav:
       - Faultflow pattern retargeting: guide/faultflow-retargeting.md
       - IEEE 1500 wrappers: guide/ieee1500-wrapper.md
       - Gate-level evidence (IHP SG13G2): guide/gate-level.md
+      - Plain JTAG for small chips: guide/plain-jtag.md
   - API Reference:
       - Overview: reference/index.md
       - Netlist & Ingest: reference/netlist.md
