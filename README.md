@@ -70,6 +70,9 @@ warptap runs Yosys itself and returns plain Verilog, which you synthesize like a
 so it fits a Yosys-based flow. The test suite synthesizes the inserted Verilog with Yosys; it
 does not run OpenROAD or LibreLane.
 
+**Does it fit a chip with little area?**
+Yes: `insert_tdr_access` inserts plain JTAG data registers, one instruction each, with no SIB network, and `has_idcode=False` leaves out the 32-bit IDCODE register, which is about half the TAP. The plain-JTAG guide page measures both.
+
 **Which pattern formats can it produce for a tester?**
 SVF, STAPL and STIL. It also writes a BSDL file describing the TAP it inserts, and the boundary
 register too for a boundary-scan design.

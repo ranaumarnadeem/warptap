@@ -258,6 +258,7 @@ def _import_tap_core(
     idcode_value: int,
     ijtag_access_opcode: int | None,
     yosys_command: str | None,
+    has_idcode: bool = True,
 ) -> None:
     """Import ``rtl/tap_core.v`` with ``idcode_value`` baked into its ``IDCODE_VALUE`` and, if
     given, ``ijtag_access_opcode`` into both ``OPCODE_EXTEST`` and ``OPCODE_SAMPLE_PRELOAD``,
@@ -267,9 +268,12 @@ def _import_tap_core(
     design, or the EXTEST mode) it keeps the plain :func:`_import_template` path: re-importing
     through ``chparam`` changes Yosys's output (an added ``hdlname`` attribute, renumbered
     internal cells) even when the value is unchanged, and those designs come out byte for byte
-    as before. The module keeps the name ``tap_core``; a design has exactly one."""
+    as before. The module keeps the name ``tap_core``; a design has exactly one. With
+    ``has_idcode=False`` it has no IDCODE register and resets to BYPASS (``HAS_IDCODE=0``)."""
     chparams: dict[str, int] = {}
-    if idcode_value != IDCODE_VALUE:
+    if not has_idcode:
+        chparams["HAS_IDCODE"] = 0
+    elif idcode_value != IDCODE_VALUE:
         chparams["IDCODE_VALUE"] = idcode_value
     if ijtag_access_opcode is not None:
         chparams["OPCODE_EXTEST"] = ijtag_access_opcode
@@ -768,6 +772,7 @@ def insert_sib_network(
     chip_reset_active_low: bool = True,
     ijtag_access_opcode: int | None = OPCODE_IJTAG_ACCESS,
     tdo_drive: str = DEFAULT_TDO_DRIVE,
+    has_idcode: bool = True,
 ) -> None:
     """Insert a TAP + SIB network into ``netlist``'s ``top`` module, matching ``graph``
     (from ``sib_plan.build_sib_plan``). Adds five new top-level JTAG ports (tck/tms/tdi/
@@ -867,7 +872,7 @@ def insert_sib_network(
     check_tdo_drive(tdo_drive)
     if problem := tap_core_parameters_error(ir_width, opcode_extest):
         raise SibInsertError(problem)
-    if problem := idcode_value_error(idcode_value):
+    if has_idcode and (problem := idcode_value_error(idcode_value)):
         raise SibInsertError(problem)
     if ijtag_access_opcode is not None and (
         problem := ijtag_access_opcode_error(ijtag_access_opcode, ir_width)
@@ -910,6 +915,7 @@ def insert_sib_network(
         idcode_value=idcode_value,
         ijtag_access_opcode=ijtag_access_opcode,
         yosys_command=yosys_command,
+        has_idcode=has_idcode,
     )
     _import_template(netlist, _BC1_SHIFT_ONLY, yosys_command=yosys_command)
     _import_template(netlist, _SIB_CELL, yosys_command=yosys_command)

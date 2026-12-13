@@ -45,7 +45,7 @@ class Bsdl:
     instruction_length: int
     opcodes: Dict[str, List[str]]
     instruction_capture: str
-    idcode_register: str
+    idcode_register: str  # "" when the file has no IDCODE_REGISTER (it is optional)
     register_access: Dict[str, List[str]]
     tap_scan: Dict[str, str]
     tap_scan_clock: Tuple[float, str]
@@ -162,7 +162,7 @@ def parse_bsdl(text: str) -> Bsdl:
         instruction_length=int(entity_attr("INSTRUCTION_LENGTH")),
         opcodes=_entries(_joined_strings(entity_attr("INSTRUCTION_OPCODE"))),
         instruction_capture=_joined_strings(entity_attr("INSTRUCTION_CAPTURE")),
-        idcode_register=_joined_strings(entity_attr("IDCODE_REGISTER")),
+        idcode_register=_joined_strings(attrs.get(("IDCODE_REGISTER", entity.group(1)), "")),
         register_access=_entries(_joined_strings(entity_attr("REGISTER_ACCESS"))),
         register_lengths={
             name: int(length)

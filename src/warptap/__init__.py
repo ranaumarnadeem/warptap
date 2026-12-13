@@ -86,6 +86,13 @@ from warptap.wsp_integrity import (
     check_wsp_integrity,
     replay_wsp_program,
 )
+from warptap.tdr_access import (
+    TdrAccess,
+    TdrAccessError,
+    TdrSpec,
+    insert_tdr_access,
+    plan_tdr_access,
+)
 from warptap.wsp_ir import WspReset
 from warptap.wsp_play import WspPlayError, WspRow, to_wsp_rows
 from warptap.yosys_io import YosysError, ingest, write_verilog_from_json
@@ -93,6 +100,11 @@ from warptap.yosys_io import YosysError, ingest, write_verilog_from_json
 __version__ = "0.0.8"
 
 __all__ = [
+    "TdrAccess",
+    "TdrAccessError",
+    "TdrSpec",
+    "insert_tdr_access",
+    "plan_tdr_access",
     "__version__",
     # errors
     "WarptapError",

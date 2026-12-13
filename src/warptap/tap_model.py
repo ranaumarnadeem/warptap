@@ -369,6 +369,17 @@ class TapModel:
             opcodes[Instruction.IJTAG_ACCESS] = self.ijtag_access_opcode
         return opcodes[self.instruction]
 
+    def _decode(self, opcode: int) -> Instruction:
+        """The instruction Update-IR latches for opcode; a TAP with other instructions
+        (warptap.tdr_access) overrides it."""
+        return decode_instruction(
+            opcode,
+            self.ir_width,
+            has_idcode=self.has_idcode,
+            ijtag_access_opcode=self.ijtag_access_opcode,
+            has_boundary=self.has_boundary,
+        )
+
     def _active_dr(self) -> DataRegister:
         dr = self._data_registers.get(self.instruction)
         if dr is None and self.instruction is Instruction.IJTAG_ACCESS:
@@ -404,13 +415,7 @@ class TapModel:
             tdo = self._ir_shift & 1
             self._ir_shift = (self._ir_shift >> 1) | ((tdi & 1) << (self.ir_width - 1))
         elif old_state is TapState.UPDATE_IR:
-            self.instruction = decode_instruction(
-                self._ir_shift,
-                self.ir_width,
-                has_idcode=self.has_idcode,
-                ijtag_access_opcode=self.ijtag_access_opcode,
-                has_boundary=self.has_boundary,
-            )
+            self.instruction = self._decode(self._ir_shift)
         elif old_state is TapState.CAPTURE_DR:
             self._active_dr().capture()
         elif old_state is TapState.SHIFT_DR:
