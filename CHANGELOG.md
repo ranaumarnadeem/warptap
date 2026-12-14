@@ -5,6 +5,8 @@ implementation stage.
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-14
+
 ### Added
 
 - **Plain JTAG data registers, for chips short of area** (`insert_tdr_access`, `TdrSpec`): each
