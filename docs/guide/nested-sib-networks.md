@@ -76,7 +76,9 @@ always-on register by name like any other instrument, and a top-level one needs 
   has the old values and puts them back on the next scan through each register. Write the
   registers again after one.
 - **Over-shift probes and integrity programs** shift 0 into the WRITE registers on their path, and
-  an always-on one commits it.
+  an always-on one commits it. An integrity program also writes every WRITE register all 1s, all
+  0s and alternating bits, one register at a time, and leaves it at 0: hold the design in reset
+  while it plays if a control must not see those values.
 - **With `ijtag_access_opcode=None`** (EXTEST selects the network), SAMPLE/PRELOAD shifts the
   always-on registers at the TDO end of the top-level chain, though it commits nothing. The BSDL's
   `DESIGN_WARNING` for that TAP says the network moves only under EXTEST, which is not true of

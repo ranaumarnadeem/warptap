@@ -11,11 +11,13 @@ a SIB's segment beside a SIB and a WRITE one in a mux arm; and a network of noth
 run SAMPLE/PRELOAD feeds from TDI. Negative: a program built for a different network (wrong
 width, swapped order, a missing SIB, a missing always-on register or one of another width) or
 a different TAP (IDCODE value, IR width, the other network instruction) fails, naming the
-first test that sees the difference.
+first test that sees the difference. And one bad bit in a WRITE register's commit or capture
+gate, which shows only on the edge that closes its SIB or arm: write_gate finds it.
 """
 
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -406,3 +408,109 @@ def test_a_program_without_an_always_on_register_fails_where_it_is_first_scanned
 
     assert not result.passed
     assert result.failures[0].test == first_failure
+
+
+# --- one bad bit in a WRITE register -------------------------------------------------------------
+
+_WIDE = 12
+# wide_signal with a 12-bit ctrl_in: longer than the scans that open its register, so most of
+# its bits never see a stray fed bit. Same ports and testbench.
+_WIDE_DESIGN = f"""
+module wide_signal (
+    input  wire clk,
+    input  wire rst_n,
+    input  wire [{_WIDE - 1}:0] ctrl_in,
+    output wire [2:0] status_out
+);
+    reg [{_WIDE - 1}:0] ctrl_latched;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) ctrl_latched <= 0;
+        else ctrl_latched <= ctrl_in;
+    assign status_out = ctrl_latched[2:0];
+endmodule
+"""
+_CAPTURE = "if (capture_dr) shift_ff <= po; else if (shift_dr) shift_ff <= si;"
+_COMMIT = "if (update_dr && select) po <= shift_ff;"
+# instrument_write.v's clocked block, whole and with one input of its gates stuck.
+_WRITE_CELL_FAULTS = {
+    "none": (_CAPTURE, _COMMIT),
+    "select_stuck_1": (_CAPTURE, "if (update_dr) po <= shift_ff;"),
+    "update_dr_stuck_1": (_CAPTURE, "if (select) po <= shift_ff;"),
+    "capture_dr_stuck_0": ("if (shift_dr) shift_ff <= si;", _COMMIT),
+}
+
+
+def _with_faulty_bit(verilog: str, instance: str, fault: str) -> str:
+    """``verilog`` with the instrument_write cell ``instance`` replaced by a faulty one."""
+    healthy = f"  instrument_write {instance} ("
+    assert verilog.count(healthy) == 1
+    capture, commit = _WRITE_CELL_FAULTS[fault]
+    return verilog.replace(healthy, f"  instrument_write_faulty {instance} (") + f"""
+module instrument_write_faulty (
+    input wire si, output wire so, output wire pin_out, input wire select,
+    input wire capture_dr, input wire shift_dr, input wire update_dr,
+    input wire tck, input wire trst_n
+);
+    reg shift_ff, po;
+    always @(posedge tck or negedge trst_n)
+        if (!trst_n) begin shift_ff <= 0; po <= 0; end
+        else begin
+            {capture}
+            {commit}
+        end
+    assign so = shift_ff;
+    assign pin_out = po;
+endmodule
+"""
+
+
+@pytest.fixture(scope="module", params=["flat", "nested", "mux"])
+def wide_register(request, tmp_path_factory, yosys_command):
+    """(program, inserted RTL, the gating slot's name) for a 12-bit WRITE register behind a
+    SIB, behind a SIB in a branch beside another, and in a ScanMux arm."""
+    ctrl = InstrumentSpec(
+        "ctrl", width=_WIDE, capture_value=0, direction=InstrumentDirection.WRITE,
+        signal_bits=_bound("ctrl_in", _WIDE),
+    )
+    status = InstrumentSpec(
+        "status", width=3, capture_value=0, direction=InstrumentDirection.READ,
+        signal_bits=_bound("status_out", 3),
+    )
+    if request.param == "mux":
+        mux = ScanMuxNode("mux_m", select_width=2, arms=(
+            ScanArm(values=(1,), instrument=_write("ctrl", "ctrl_in", _WIDE)),
+            ScanArm(values=(2,), instrument=_live_read("status", "status_out", 3)),
+        ))
+        graph = PhysicalGraph(chain=(mux,))
+        root = ModuleInstance("wide_signal", children=(
+            ModuleInstance("ctrl"), ModuleInstance("status"),
+        ))
+    else:
+        specs = [ctrl, status]
+        if request.param == "nested":
+            specs = [HierarchySpec("bank", children=(status, ctrl))]
+        graph, root = build_sib_plan(specs, top_name="wide_signal")
+    folder = tmp_path_factory.mktemp("wide_register")
+    (folder / "wide_signal.v").write_text(_WIDE_DESIGN, encoding="utf-8")
+    verilog = _inserted(folder, yosys_command, "wide_signal", graph)
+    return build_integrity_program(graph, root), verilog
+
+
+@pytest.mark.parametrize("bit", [0, 1, 6, _WIDE - 1])
+@pytest.mark.parametrize("fault", list(_WRITE_CELL_FAULTS))
+def test_one_bad_bit_in_a_write_registers_gates_fails_the_program(
+    fault, bit, wide_register, fixtures_dir, iverilog_command, vvp_command
+):
+    """A bit that commits when it shouldn't, or doesn't capture, behaves as a healthy one in
+    every scan that writes the register: its two flops hold the same value. Only the edge that
+    closes the register's SIB, fed the other value, tells them apart."""
+    program, verilog = wide_register
+    names = re.findall(rf"  instrument_write (\S*_inst_{bit}) \(", verilog)
+    assert len(names) == 1
+    observed = _observed_tdo(
+        fixtures_dir, iverilog_command, vvp_command, "wide_signal",
+        _with_faulty_bit(verilog, names[0], fault), program,
+    )
+    result = check_integrity(program, observed)
+
+    assert result.passed == (fault == "none"), result.failures

@@ -91,7 +91,7 @@ def test_tests_run_in_order_with_extest():
     assert names[15:] == [
         "idcode", *_TAP_PATHS, "network_closed",
         "open_sib_ctrl", "open_sib_status", "open_sib_stub", "open_all",
-        "sample_preload", "network_hold",
+        "sample_preload", "network_hold", "write_gate_ctrl",
         "write_readback_ctrl", "tms_reset",
     ]
 
@@ -100,10 +100,14 @@ def test_tap_paths_and_network_hold_can_be_left_out():
     expected = [
         "idcode", "network_closed",
         "open_sib_ctrl", "open_sib_status", "open_sib_stub", "open_all",
-        "write_readback_ctrl", "tms_reset",
+        "write_gate_ctrl", "write_readback_ctrl", "tms_reset",
     ]
     names = [t.name for t in _program(tap=_EXTEST, tap_paths=False, network_hold=False).tests]
     assert names[15:] == expected
+    without = _program(tap=_EXTEST, tap_paths=False, network_hold=False, write_gate=False)
+    assert [t.name for t in without.tests[15:]] == [
+        name for name in expected if name != "write_gate_ctrl"
+    ]
     # By default (IJTAG_ACCESS) one more opcode is unimplemented, and "extest" goes too.
     names = [t.name for t in _program(tap_paths=False, network_hold=False).tests]
     assert names[16:] == expected
@@ -190,7 +194,8 @@ def test_the_default_ijtag_access_opcode_needs_a_4_bit_ir():
 def test_a_live_instrument_is_masked_where_it_reaches_tdo():
     """status's captured bit reaches TDO only through its open SIB: its own probe and
     open_all's, the close-all scans right after them (opening the next target), and
-    network_hold's capture, which closes every SIB after it."""
+    network_hold's capture, which closes every SIB after it (without it, the close scan
+    write_gate starts with)."""
     program = _program()
     probe = [c for c in program.cycles if c.test == "open_sib_status" and c.shift]
     assert sum(not c.care for c in probe) == 1
@@ -200,7 +205,7 @@ def test_a_live_instrument_is_masked_where_it_reaches_tdo():
         c.test for c in _program(network_hold=False).cycles if c.shift and not c.care
     }
     assert masked_tests == {
-        "open_sib_status", "open_sib_stub", "open_all", "write_readback_ctrl"
+        "open_sib_status", "open_sib_stub", "open_all", "write_gate_ctrl"
     }
 
 
@@ -431,7 +436,7 @@ def test_with_ijtag_access_extest_and_sample_preload_are_tested_as_bypass():
     assert names[16:] == [
         "idcode", *_TAP_PATHS, "network_closed",
         "open_sib_ctrl", "open_sib_status", "open_sib_stub", "open_all",
-        "extest", "sample_preload", "network_hold",
+        "extest", "sample_preload", "network_hold", "write_gate_ctrl",
         "write_readback_ctrl", "tms_reset",
     ]
 
@@ -532,12 +537,13 @@ def _instrument(graph: PhysicalGraph, name: str) -> InstrumentNode:
 
 def test_always_on_registers_get_no_probe_of_their_own():
     """Only the SIBs and the mux arms are probed. Each always-on WRITE register is written and
-    read back, wherever it sits."""
+    read back, wherever it sits; write_gate closes those that something closes."""
     names = [t.name for t in _always_on_program(_always_on_graph()).tests]
     assert names[names.index("network_closed") :] == [
         "network_closed",
         "open_sib_h", "open_sib_x", "open_mux_m_1", "open_sib_y", "open_mux_m_2", "open_all",
         "extest", "sample_preload", "network_hold",
+        "write_gate_seg_w", "write_gate_arm_w",
         "write_readback_seg_w", "write_readback_arm_w", "write_readback_top_w",
         "tms_reset",
     ]
@@ -564,7 +570,8 @@ def test_network_closed_shifts_the_top_level_always_on_registers_out():
 _NETWORK_TESTS = {
     "network_closed",
     "open_sib_h", "open_sib_x", "open_mux_m_1", "open_sib_y", "open_mux_m_2", "open_all",
-    "network_hold", "write_readback_seg_w", "write_readback_arm_w", "write_readback_top_w",
+    "network_hold", "write_gate_seg_w", "write_gate_arm_w",
+    "write_readback_seg_w", "write_readback_arm_w", "write_readback_top_w",
 }
 
 # The tests in which a READ register's captured bits reach TDO: those with a scan that
@@ -573,16 +580,20 @@ _NETWORK_TESTS = {
 # after each, in network_hold if the last probe leaves it open (sib_h: open_all does), and in
 # the write_readback scans through it: seg_w's, and arm_w's first, which starts with sib_h
 # still open from seg_w's and closes it while it selects arm 2; top_w's applies need nothing
-# opened, so they scan through what arm_w's left open, arm 2.
+# opened, so they scan through what arm_w's left open, arm 2. write_gate's scans start and end
+# all closed: each opens only its own register's segment.
 _REACHES_TDO = {
     "head": _NETWORK_TESTS,
     "tail": _NETWORK_TESTS,
     "seg": {
         "open_sib_h", "open_sib_x", "open_mux_m_1", "open_all", "network_hold",
-        "write_readback_seg_w", "write_readback_arm_w",
+        "write_gate_seg_w", "write_readback_seg_w", "write_readback_arm_w",
     },
     "arm_r": {"open_mux_m_1", "open_sib_y", "open_mux_m_2"},
-    "arm_r2": {"open_mux_m_2", "open_all", "write_readback_arm_w", "write_readback_top_w"},
+    "arm_r2": {
+        "open_mux_m_2", "open_all",
+        "write_gate_arm_w", "write_readback_arm_w", "write_readback_top_w",
+    },
 }
 
 
@@ -767,9 +778,11 @@ def test_write_readback_starts_from_the_state_its_interpreter_assumes(tap, netwo
     on each one under the network's instruction, seg_w and arm_w on those that keep their
     segment live), and the network is all closed when the interpreter's first scan starts:
     after network_hold, or without it after the close scan the first write_readback test
-    starts with."""
+    starts with. (write_gate, between them, is the next test's.)"""
     graph = _always_on_graph()
-    program = _always_on_program(graph, tap=tap, network_hold=network_hold)
+    program = _always_on_program(
+        graph, tap=tap, network_hold=network_hold, write_gate=False
+    )
     states = _states_after_updates(program, graph, tap)
     first = next(i for i, (test, *_rest) in enumerate(states) if test.startswith("write_"))
     if not network_hold:
@@ -778,3 +791,44 @@ def test_write_readback_starts_from_the_state_its_interpreter_assumes(tap, netwo
     for test, _select, writes in states[:first]:
         assert writes == {"seg_w": 0, "arm_w": 0, "top_w": 0}, test
     assert not any(states[first - 1][1].values())
+
+
+@pytest.mark.parametrize("network_hold", [True, False], ids=["network_hold", "without"])
+@pytest.mark.parametrize("tap", [_IJTAG_ACCESS, _EXTEST], ids=["ijtag", "extest"])
+def test_write_gate_closes_each_register_on_the_value_it_doesnt_hold(tap, network_hold):
+    """Each WRITE register behind a SIB or an arm, or in the segment of one, is closed holding
+    all 1s and then all 0s, every other WRITE register at 0 throughout. It ends as
+    write_readback needs it: all closed, all 0. top_w, always on at the top level, has no
+    closing edge, so no test."""
+    graph = _always_on_graph()
+    program = _always_on_program(graph, tap=tap, network_hold=network_hold)
+    tests = [t.name for t in program.tests if t.name.startswith("write_gate_")]
+    assert tests == ["write_gate_seg_w", "write_gate_arm_w"]
+    states = _states_after_updates(program, graph, tap)
+    for test in tests:
+        name = test.removeprefix("write_gate_")
+        ones = (1 << _instrument(graph, name).width) - 1
+        during = [state for state in states if state[0] == test]
+        closed = [
+            writes[name]
+            for (_, before, _w), (_, select, writes) in zip(during, during[1:])
+            if any(before.values()) and not any(select.values())
+        ]
+        assert closed == [ones, 0, 0]
+        for _test, _select, writes in during:
+            assert all(v == 0 for other, v in writes.items() if other != name)
+        assert not any(during[-1][1].values()) and during[-1][2][name] == 0
+
+
+def test_a_register_in_an_arm_on_value_0_has_no_write_gate_test():
+    """Closing every SIB and mux leaves value 0's arm selected: its register never closes."""
+    write = InstrumentNode("w", 4, 0, InstrumentDirection.WRITE)
+    mux = ScanMuxNode("mux_m", select_width=1, arms=(
+        ScanArm(values=(0,), instrument=write),
+        ScanArm(values=(1,), instrument=InstrumentNode("r", 2, 0b10)),
+    ))
+    root = ModuleInstance("top", children=(ModuleInstance("w"), ModuleInstance("r")))
+    program = build_integrity_program(PhysicalGraph(chain=(mux,)), root, margin=MARGIN)
+    names = [t.name for t in program.tests]
+    assert "write_readback_w" in names
+    assert not [name for name in names if name.startswith("write_gate_")]

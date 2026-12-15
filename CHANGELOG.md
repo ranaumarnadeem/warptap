@@ -5,6 +5,17 @@ implementation stage.
 
 ## [Unreleased]
 
+### Added
+
+- **The JTAG integrity program tests each WRITE register's commit gate and capture**
+  (`write_gate_<instrument>`, on by default; `write_gate=False` leaves them out). A register
+  bit that commits when it shouldn't, or doesn't capture, reads back right in every write,
+  because its two flops then hold the same value: on a register longer than the scans that
+  open it, the program missed it. Each register behind a SIB or a ScanMux arm is now closed
+  while it is fed the complement of what it holds, opened again and read, at all 1s and all
+  0s. Programs get longer: nine more scans and two register widths of fed bits per register,
+  more for one behind nested SIBs.
+
 ## [0.0.9] - 2026-12-14
 
 ### Added

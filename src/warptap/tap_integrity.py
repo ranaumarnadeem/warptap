@@ -33,15 +33,25 @@ here runs, in order:
    moves but a trailing run of always-on registers, below), then ``network_hold`` (one scan
    through the network as the probes left it, paused holding an alternating pattern and then
    its complement, which ends by closing every SIB);
-10. ``write_readback_<instrument>``: each WRITE instrument, an always-on one included, written
+10. ``write_gate_<instrument>``: each WRITE instrument behind a SIB or a ScanMux arm, or in the
+    segment of one, holding its value through the edge that closes it (``write_gate``, below);
+11. ``write_readback_<instrument>``: each WRITE instrument, an always-on one included, written
     with an alternating pattern P and read back (Capture-DR captures what it last committed),
     then ~P, then 0 (``write_readback``);
-11. ``tms_reset``: five TMS=1 cycles (no TRST), then the reset instruction's scan again --
+12. ``tms_reset``: five TMS=1 cycles (no TRST), then the reset instruction's scan again --
     IEEE 1149.1's Test-Logic-Reset reload.
 
 Every probe starts from an all-closed network: :func:`~warptap.sib_retarget.
 stage_open_sequence` leaves an already-open SIB it isn't asked about open, so each probe is
 preceded by one scan that closes whatever the last one opened.
+
+``write_gate`` tests what a write and its read can't: while its gate is live a WRITE bit's
+two flops hold the same value at every Update-DR and Capture-DR, so one that commits when it
+shouldn't, or doesn't capture, reads back right. The edge that closes the register is the one
+that must not commit, so the register, holding all 1s and then all 0s, is closed by a scan
+that feeds it the complement, opened again by one that feeds as many extra bits of the
+complement first (a closed register's cells still shift, so each holds the wrong value before
+the capture), and read. It ends closed, at 0.
 
 An always-on register, a bare :class:`~warptap.icl_model.InstrumentNode` in a chain (in the
 scan path whenever its segment is, with no select bit), gets no probe of its own. Its cells
@@ -52,10 +62,10 @@ closes again. Probes and close scans feed 0 into all the content on their path, 
 0 into each always-on WRITE register whose gate stays live across them: one at the top level
 on every network scan, one in a segment while the scan keeps the segment live. The
 :class:`~warptap.pdl_interpreter.PDLInterpreter` that builds ``write_readback`` therefore finds
-the network as it assumes, all closed (after ``network_hold``, or after one close scan without
-it) with every WRITE register 0. With EXTEST selecting the network, SAMPLE/PRELOAD shifts the
-run of top-level always-on registers after the last top-level SIB or mux
-(:meth:`~warptap.sib_model.SibNetworkRegister.shift_unselected`): ``sample_preload`` shows
+the network as it assumes, all closed (after ``write_gate`` or ``network_hold``, or after one
+close scan without them) with every WRITE register 0. With EXTEST selecting the network,
+SAMPLE/PRELOAD shifts the run of top-level always-on registers after the last top-level SIB or
+mux (:meth:`~warptap.sib_model.SibNetworkRegister.shift_unselected`): ``sample_preload`` shows
 their captured bits, then what feeds the run (the frozen ``so`` of the slot before it, or TDI
 when every top-level slot is always on), and is longer by the run's width.
 
@@ -94,11 +104,10 @@ design's value, so those bits are don't-care too.
 What the program can't see: whatever a TAP register does while another instruction is
 selected (every DR read starts with a capture), decodes of the opcodes Update-IR never
 latches (it normalizes every unimplemented one to BYPASS), TDO outside the shift states,
-mostly a SIB's capture (it recaptures the state it last committed, which its shift bit
-normally already holds), and a WRITE register's commit gate on the edge that closes its SIB,
-its arm or its segment (the program closes one only while the register holds 0, and the
-closing scan feeds it 0). A fault simulator grading the program finds those faults
-undetected.
+and mostly a SIB's capture (it recaptures the state it last committed, which its shift bit
+normally already holds). Nor, for a WRITE register with no edge that closes it (an always-on
+one at the top level, or one in an arm on value 0), its commit gate and its capture. A fault
+simulator grading the program finds those faults undetected.
 
 A consumer plays :attr:`IntegrityProgram.cycles` one TCK period each: TMS, TDI and TRST_N
 applied for the period, TDO sampled before its rising edge on a ``shift`` cycle, and passes
@@ -129,7 +138,7 @@ from warptap.pdl_interpreter import PDLInterpreter
 from warptap.sib_layout import compose_bits, layout_bit_length
 from warptap.sib_model import SibNetworkRegister
 from warptap.sib_overshift import build_overshift_ops, default_sentinel_pattern
-from warptap.sib_retarget import stage_open_sequence
+from warptap.sib_retarget import open_path_to, stage_open_sequence
 from warptap.tap_fsm import TapState
 from warptap.tap_ir import GotoState, Runtest, ShiftDR, ShiftIR, bits_from_int, bits_to_int
 from warptap.tap_ir_play import shift_op_ranges, to_cycles
@@ -479,6 +488,7 @@ def build_integrity_program(
     write_readback: bool = True,
     tap_paths: bool = True,
     network_hold: bool = True,
+    write_gate: bool = True,
     boundary: Optional[BsrPlan] = None,
     reset_pins: Optional[Mapping[str, int]] = None,
 ) -> IntegrityProgram:
@@ -501,8 +511,9 @@ def build_integrity_program(
     every READ instrument bound to a design signal. ``live_values`` gives the captured value
     of some of them, which makes their bits care bits. ``margin`` is the number of sentinel
     bits fed past each register's length (at least 1: a register's length shows only when a
-    fed bit comes back out). ``exhaustive_opcodes``, ``write_readback``, ``tap_paths`` and
-    ``network_hold`` each include a group of tests (see the module docstring)."""
+    fed bit comes back out). ``exhaustive_opcodes``, ``write_readback``, ``tap_paths``,
+    ``network_hold`` and ``write_gate`` each include a group of tests (see the module
+    docstring)."""
     if margin < 1:
         raise TapIntegrityError(f"margin must be >= 1, got {margin}")
     _check_boundary(graph, tap, boundary)
@@ -531,6 +542,7 @@ def build_integrity_program(
         write_readback=write_readback,
         tap_paths=tap_paths,
         network_hold=network_hold,
+        write_gate=write_gate,
     )
     if boundary is not None:
         # Before tms_reset, which stays last.
@@ -1089,6 +1101,43 @@ def _network_hold_tests(
     return tests
 
 
+def _write_gate_ops(graph: PhysicalGraph, ins: InstrumentNode) -> list[_IrOp]:
+    """The WRITE register ``ins`` closed holding all 1s, then all 0s, each time by a scan that
+    feeds it the complement, then opened by one that fills it with the complement before its
+    capture, and read. From an all-closed network with every WRITE register 0, and back to it.
+    Nothing for a register that closing every SIB and mux doesn't close: always on at the top
+    level, or in an arm on value 0."""
+    path = {step.name: step.value for step in open_path_to(graph, ins.name)}
+    if not path or not list(path.values())[-1]:
+        return []
+    rounds = stage_open_sequence(graph, path)
+    opened = rounds[-1]
+    ones = (1 << ins.width) - 1
+
+    def scan(now: dict, after: dict, value: int, lead: Sequence[int] = ()) -> list[_IrOp]:
+        """One scan taking the network from ``now`` to ``after``, the register fed ``value``
+        and every other register 0, after the ``lead`` bits, which run past the chain."""
+        bits = compose_bits(
+            graph, now, after, target_instrument=ins.name, payload_value=value
+        )
+        fed = [*lead, *reversed(bits)]
+        return _dr_scan(len(fed), bits_to_int(fed))
+
+    def reopen(fill: int) -> list[_IrOp]:
+        ops: list[_IrOp] = []
+        now: dict = {}
+        for after in rounds:
+            last = after is opened
+            ops += scan(now, after, 0, [fill] * ins.width if last else ())
+            now = after
+        return ops
+
+    ops = reopen(0) + scan(opened, opened, ones) + scan(opened, {}, 0)
+    ops += reopen(0) + scan(opened, opened, 0) + scan(opened, {}, ones)  # reads the 1s
+    ops += reopen(1) + scan(opened, opened, 0) + scan(opened, {}, 0)  # reads the 0s
+    return ops
+
+
 def _integrity_tests(
     graph: PhysicalGraph,
     root: ModuleInstance,
@@ -1100,6 +1149,7 @@ def _integrity_tests(
     write_readback: bool,
     tap_paths: bool,
     network_hold: bool,
+    write_gate: bool,
 ) -> list[IntegrityTest]:
     ir_width = tap.ir_width
     reset_dr = 32 if tap.has_idcode else 1
@@ -1151,13 +1201,20 @@ def _integrity_tests(
             opened = {}  # network_hold closes every SIB
 
         writes = [i for i in instruments.values() if i.direction is InstrumentDirection.WRITE]
+        # write_gate and the interpreter start from an all-closed network with every WRITE
+        # register 0. network_hold, or the close scan here, leaves it all closed, and the tests
+        # before commit nothing but 0: their scans feed 0 into all the content on their path, so
+        # an always-on WRITE register that commits on them commits 0.
+        closing = _close_all(graph, opened)
+        if write_gate:
+            for ins in writes:
+                ops = _write_gate_ops(graph, ins)
+                if ops:
+                    tests.append(IntegrityTest(f"write_gate_{ins.name}", (), tuple(closing + ops)))
+                    closing = []
+
         if write_readback and writes:
-            # The interpreter starts from an all-closed network with every WRITE register 0.
-            # network_hold, or the close scan below, leaves it all closed, and the tests before
-            # commit nothing but 0: their scans feed 0 into all the content on their path, so
-            # an always-on WRITE register that commits on them commits 0.
             pdl = PDLInterpreter(graph, root)
-            closing = _close_all(graph, opened)
             for ins in writes:
                 start = len(pdl.program)
                 dotted = _dotted_address(root, ins.name)
