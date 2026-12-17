@@ -42,6 +42,7 @@ nav:
       - Nested SIB networks: guide/nested-sib-networks.md
       - Multi-arm ScanMux: guide/scan-mux.md
       - Named sub-field addressing: guide/field-addressing.md
+      - Several instruments in one apply: guide/grouped-applies.md
       - ICL / PDL import: guide/icl-pdl-import.md
       - System-clock pulsing (-sck): guide/sck-clock-pulsing.md
       - Faultflow pattern retargeting: guide/faultflow-retargeting.md

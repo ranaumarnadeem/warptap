@@ -408,7 +408,7 @@ def test_iread_with_field_resolves_through_a_nested_hierarchy():
     pdl = _interpreter_with_nested_alias()
     pdl.iTarget("status_reg")
     pdl.iRead(0b11, field="hi")  # bits[3:2]
-    assert pdl._pending_reads == {"status_reg": (0b11, 2, 3)}
+    assert pdl._pending_reads == {"status_reg": [(0b11, 2, 3)]}
 
 
 # --- Stage 15: iRunLoop's -sck clock selector -----------------------------------------------

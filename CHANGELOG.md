@@ -16,6 +16,21 @@ implementation stage.
   0s. Programs get longer: nine more scans and two register widths of fed bits per register,
   more for one behind nested SIBs.
 
+### Fixed
+
+- **One `iApply` applies everything queued.** Up to 0.0.9 it applied only what was queued for the
+  current `iTarget`'s instrument, with no error: a write queued for another instrument was not
+  shifted (a later `iApply` that happened to target that instrument then shifted it), and a read
+  of another instrument was never compared, so a check could pass without being made. PDL that
+  groups commands for several instruments under one `iApply`, read with `import_pdl`, was
+  affected too. Now every queued instrument is reached, in one scan unless two sit on different
+  arms of a ScanMux. Programs that apply each instrument on its own come out bit for bit the
+  same. **If yours groups them, regenerate its patterns.**
+- **Several `iRead`s of one register's fields are all checked.** Before, only the last one queued
+  before an `iApply` was.
+- An `iApply` with something queued for an instance that holds no instrument raises
+  `SibRetargetError` instead of dropping it.
+
 ## [0.0.9] - 2026-12-14
 
 ### Added

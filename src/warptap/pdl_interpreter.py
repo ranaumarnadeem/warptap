@@ -1,8 +1,9 @@
 """PDL (Procedural Description Language) interpreter and static SIB-network retargeting
 (implementation_plan.md §7 Stage 5, §3.3). ``iWrite``/``iRead``/``iRunLoop`` are non-executing
 setup commands mutating pending state; ``iApply`` is the sole action command, resolving the
-SIB path to the current ``iTarget`` scope and emitting a two-phase Capture-Shift-Update
-sequence as :mod:`warptap.tap_ir` ops -- pure data, no simulation side effect. A downstream
+SIB paths to every instrument a pending ``iWrite`` or ``iRead`` addresses and emitting a
+two-phase Capture-Shift-Update sequence as :mod:`warptap.tap_ir` ops -- pure data, no
+simulation side effect. A downstream
 backend (``tap_ir_play.play()`` for cross-sim testing; a future Stage 7 SVF/STAPL emitter)
 walks the same ops list, demonstrating the "stateless pretty-printers over one IR" property
 §3.4 promises.
@@ -13,14 +14,14 @@ dependency shape, matching Stage 4's "keep it fully independent" precedent.
 
 Stage 11 adds ``self.history`` (:mod:`warptap.pdl_history`) alongside ``self.program``: a
 parallel, additive-only record of each successful command call in call order, needed because
-which instrument/value a given ``iApply`` actually targeted is provably unrecoverable from the
+which instruments/values a given ``iApply`` actually targeted is provably unrecoverable from the
 low-level ``ShiftDR`` ops alone (see ``pdl_history``'s own module docstring). Nothing about
 ``self.program``'s own deferred/batched lowering changes.
 """
 
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Iterable, Optional, Union
 
 from warptap.errors import WarptapError
 from warptap.icl_model import (
@@ -112,16 +113,14 @@ def _target_layout(
     return found
 
 
-def _read_mask_bits(total_bits: int, offset: int, low: int, high: int) -> list[int]:
-    """Position-ordered mask: 1 at exactly ``[offset + low, offset + high]``, 0 everywhere
-    else -- generalizes the original whole-instrument mask (Stage 5) to support a named
-    sub-field ``iRead`` (Stage 15) addressing less than the full instrument: ``(low, high) =
-    (0, width - 1)`` reproduces the original mask exactly, an iRead's whole-instrument
-    expectation never being about any other slot's structural select bits, only the target's
-    own content."""
+def _read_mask_bits(total_bits: int, ranges: Iterable[tuple[int, int]]) -> list[int]:
+    """Position-ordered mask: 1 at exactly ``[first, last]`` for each of ``ranges``, 0 everywhere
+    else. One range per pending ``iRead``: a whole instrument's content bits, or a named
+    sub-field's (Stage 15), never any slot's structural select bits."""
     bits = [0] * total_bits
-    for k in range(low, high + 1):
-        bits[offset + k] = 1
+    for first, last in ranges:
+        for k in range(first, last + 1):
+            bits[k] = 1
     return bits
 
 
@@ -213,9 +212,13 @@ class PDLInterpreter:
         # to it instead of a bare 0, and every scan iApply emits gives each non-target WRITE
         # register that commits on it its value from here (held values).
         self._committed_writes: dict[str, int] = {}
-        # (expected, low_bit, high_bit) -- (low_bit, high_bit) = (None, None) means "whole
-        # instrument," resolved against the target's real width in iApply itself.
-        self._pending_reads: dict[str, tuple[int, Optional[int], Optional[int]]] = {}
+        # Each instrument's pending reads, in call order: (expected, low_bit, high_bit) --
+        # (low_bit, high_bit) = (None, None) means "whole instrument," resolved against the
+        # target's real width in iApply itself.
+        self._pending_reads: dict[str, list[tuple[int, Optional[int], Optional[int]]]] = {}
+        # The instruments with a pending write or read, in the order they were first queued (a
+        # dict for its order; the values mean nothing).
+        self._queued: dict[str, None] = {}
         # What the network's SIBs and muxes hold as this interpreter last left them: each open
         # SIB -> 1, each mux -> its value (the form stage_open_sequence's rounds take). Empty
         # is all closed, the state after a reset. A dict from the start: an apply with no
@@ -268,25 +271,29 @@ class PDLInterpreter:
             low, high = _resolve_field(self._graph, scope.name, field)
             current = self._pending_writes.get(scope.name, self._committed_writes.get(scope.name, 0))
             self._pending_writes[scope.name] = _set_bit_range(current, low, high, value)
+        self._queued[scope.name] = None
         self.history.append(PdlWriteStmt(field if field is not None else scope.name, value))
 
     def iRead(self, expected: int, field: Optional[str] = None) -> None:
-        """Queue an expected value for the current scope's next ``iApply`` -- populates
-        the emitted ``ShiftDR``'s ``tdo``/``mask`` fields (§ note in ``iApply``), not
-        evaluated here. With no ``field`` (the default), the whole instrument's content is
-        compared, exactly as before -- resolution of *which* bits that means is deferred to
-        ``iApply`` (which already looks up the target's width via ``_target_layout`` anyway),
-        not resolved eagerly here, so this path adds no new lookup/failure mode for existing
-        callers. With ``field`` naming a declared :class:`~warptap.icl_model.Alias`, only that
-        sub-range is masked in; the rest of the instrument's content is don't-care for this
-        read -- real PDL's named sub-field addressing, resolved eagerly here since it needs
-        the instrument's declared aliases, unlike the whole-instrument case."""
+        """Queue an expected value for the next ``iApply`` -- populates the emitted ``ShiftDR``'s
+        ``tdo``/``mask`` fields (§ note in ``iApply``), not evaluated here. Every read queued for
+        an instrument is checked, so several of its fields can be; where two name the same bit,
+        the later one's value is the one expected, as a later ``iWrite``'s is the one written.
+
+        With no ``field`` (the default), the whole instrument's content is compared, exactly as
+        before -- resolution of *which* bits that means is deferred to ``iApply`` (which already
+        looks up the target's width via ``_target_layout`` anyway), not resolved eagerly here, so
+        this path adds no new lookup/failure mode for existing callers. With ``field`` naming a
+        declared :class:`~warptap.icl_model.Alias`, only that sub-range is masked in; the rest of
+        the instrument's content is don't-care for this read -- real PDL's named sub-field
+        addressing, resolved eagerly here since it needs the instrument's declared aliases, unlike
+        the whole-instrument case."""
         scope = self._require_scope("iRead")
-        if field is None:
-            self._pending_reads[scope.name] = (expected, None, None)
-        else:
+        low = high = None
+        if field is not None:
             low, high = _resolve_field(self._graph, scope.name, field)
-            self._pending_reads[scope.name] = (expected, low, high)
+        self._pending_reads.setdefault(scope.name, []).append((expected, low, high))
+        self._queued[scope.name] = None
         self.history.append(PdlReadStmt(field if field is not None else scope.name, expected))
 
     def iRunLoop(self, count: int, *, sck_port: Optional[str] = None) -> None:
@@ -315,42 +322,60 @@ class PDLInterpreter:
         self.history.append(PdlRunLoopStmt(count, sck_port))
 
     def iApply(self) -> list[Union[ShiftDR, GotoState]]:
-        """The sole action command: reaches the current scope's instrument, shifts its
-        payload and its expected read, clears its pending write and read, and returns the ops
-        (also appended to ``self.program``).
+        """The sole action command: applies every ``iWrite`` and ``iRead`` queued since the last
+        one, whatever instruments they address, and returns the ops (also appended to
+        ``self.program``). Nothing stays queued. With nothing queued it reaches the current
+        scope's instrument: ``iTarget`` then ``iApply`` opens its path and scans it.
 
-        Phase 1 opens the target's path, the SIBs and mux arms that enclose it
+        All the targets share one payload scan where one can reach them all, which is always but
+        for one case: two targets on different arms of a ScanMux can't be on the scan path
+        together. The apply then takes more than one payload scan, each with its own phase 1
+        (:meth:`_plan_scans`). Taken in the order they were queued, each instrument goes into the
+        first scan that can reach it beside what that one already reaches, so the instrument
+        queued first is always in the first scan, and a WRITE register's new value is on its
+        signal before a later scan captures. What an ``iRead`` of a WRITE register sees doesn't
+        depend on any of this: the scan that writes the register captures it first, so a read
+        queued with a write sees the value from before the apply. To check an effect a write has
+        on another instrument, read it in an ``iApply`` of its own. Up to 0.0.9 an apply covered
+        the current scope's instrument only and left the rest queued, with no error.
+
+        Raises :class:`~warptap.sib_retarget.SibRetargetError`, naming it, if something is queued
+        for an instance that holds no instrument in the network. Nothing is emitted then.
+
+        Phase 1 opens the targets' paths, the SIBs and mux arms that enclose them
         (:func:`~warptap.sib_retarget.open_path_to`), one round per
         :func:`~warptap.sib_retarget.stage_open_sequence` entry. A closed SIB's nested content
         isn't on the scan path (``tests/test_sib_cell_nested_cross_sim.py``), so from a closed
-        network a target ``d`` levels deep takes ``d`` rounds, each opening one more level; a
-        mux arm opens the same way, its round committing the arm. Each round closes whatever
-        else is open, and its length is that of what is open as it starts
-        (``self._currently_open`` for the first round, the previous round's map after that):
-        content another target left open is still on the path. When ``self._currently_open``
-        already has the whole path open there is no round, and nothing else is closed either.
-        A top-level always-on target's path is empty, so it gets no round;
+        network a target ``d`` levels deep takes ``d`` rounds, each opening one more level, of
+        every target's path at once; a mux arm opens the same way, its round committing the arm.
+        Each round closes whatever else is open, and its length is that of what is open as it
+        starts (``self._currently_open`` for the first round, the previous round's map after
+        that): content another target left open is still on the path. When
+        ``self._currently_open`` already has every path open there is no round, and nothing else
+        is closed either. A top-level always-on target's path is empty, so it needs no round;
         ``stage_open_sequence`` answers an empty target with one all-closed round, which
         ``tap_integrity``'s ``network_closed`` probe relies on, so that case is decided here.
 
         Phase 2 is one scan through what phase 1 left open, every select bit kept as it is,
-        with the target's content on the path: a leaf SIB's or a leaf arm's instrument, or an
-        always-on register in a live chain. Its cells get the payload: the pending ``iWrite``,
-        else for a WRITE target its last committed value (``self._committed_writes``), never a
-        bare 0, since this scan always commits a WRITE target (its gate stays live across it;
-        real-RTL regression tests in ``tests/test_sib_insert_write_instrument_cross_sim.py``
-        and ``tests/test_sib_insert_scan_mux_cross_sim.py``). A pending ``iRead`` expects its
-        value in the same cells, masked to the target, or to the field it named.
+        with the targets' content on the path: a leaf SIB's or a leaf arm's instrument, or an
+        always-on register in a live chain. A target's cells get its payload: the pending
+        ``iWrite``, else for a WRITE target its last committed value
+        (``self._committed_writes``), never a bare 0, since this scan always commits a WRITE
+        target (its gate stays live across it; real-RTL regression tests in
+        ``tests/test_sib_insert_write_instrument_cross_sim.py`` and
+        ``tests/test_sib_insert_scan_mux_cross_sim.py``). A pending ``iRead`` expects its value
+        in the same cells; the scan's mask covers what the reads named, instruments or fields,
+        and nothing else.
 
         Held values: a WRITE register commits on every Update-DR where its gate stays live
         across the round (``sib_layout.compose_bits``'s ``held`` rule), so not only when it is
         the target. A top-level always-on one commits on every scan; SIB S's instrument, or one
         in S's segment, on every scan that keeps S open; a mux arm's instrument, or one in the
         arm's nested chain, on every scan that keeps the arm selected. Every round, phase 1's
-        and phase 2's, passes ``held=self._committed_writes`` as it stood before this apply, so
-        such a register gets its committed value back instead of the 0 fill (in phase 2 the
-        target's payload comes first), and it keeps the value last written to it however other
-        targets are reached. For example, after ``t`` (a WRITE register behind SIB ``sib_t`` in
+        and phase 2's, passes ``held=self._committed_writes``, which a payload scan's new values
+        enter with that scan, so such a register gets its committed value back instead of the 0
+        fill (in phase 2 the target's payload comes first), and it keeps the value last written
+        to it however other targets are reached. For example, after ``t`` (a WRITE register behind SIB ``sib_t`` in
         hierarchy SIB ``sib_s``) is written, an always-on target directly in ``sib_s``'s
         segment has its whole path open: no round runs, ``sib_t`` stays open, and the payload
         scan passes through ``t`` and commits it, with its own value. READ registers have no
@@ -363,25 +388,48 @@ class PDLInterpreter:
         back on the next scan through its live segment, until the next write to it.
         """
         scope = self._require_scope("iApply")
+        scans = self._plan_scans(self._queued or [scope.name])
         self.history.append(PdlApplyStmt())
-        instrument_name = scope.name
-        target_path = open_path_to(
-            self._graph, instrument_name, network_configuration=self._currently_open
-        )
-
+        self._queued.clear()
         ops: list[Union[ShiftDR, GotoState]] = []
+        for names, target_open in scans:
+            ops += self._open_paths(target_open)
+            ops += self._scan_payloads(names)
+        self.program.extend(ops)
+        return ops
 
-        # Phase 1: one round per stage_open_sequence entry. Each round asserts exactly that
-        # round's open_after select bits; every other SIB (including whatever a prior
-        # iApply left open, on round 1) is driven closed. Sized against `prior_open` -- the
-        # network's actual physical state entering that round. A WRITE register whose cells
-        # commit in a round gets its committed value back (held), as it stood before this
-        # apply; the target's included.
+    def _plan_scans(self, names: Iterable[str]) -> list[tuple[list[str], dict[str, int]]]:
+        """The payload scans that reach every instrument in ``names``: each one's instruments
+        and the SIBs (1) and mux arms (the arm's value) that must be open for them. An
+        instrument goes into the first scan none of whose muxes it needs on another arm."""
+        scans: list[tuple[list[str], dict[str, int]]] = []
+        for name in names:
+            path = {
+                step.name: step.value
+                for step in open_path_to(
+                    self._graph, name, network_configuration=self._currently_open
+                )
+            }
+            for members, target_open in scans:
+                if all(target_open.get(slot, value) == value for slot, value in path.items()):
+                    members.append(name)
+                    target_open.update(path)
+                    break
+            else:
+                scans.append(([name], path))
+        return scans
+
+    def _open_paths(self, target_open: dict[str, int]) -> list[Union[ShiftDR, GotoState]]:
+        """Phase 1 of :meth:`iApply`: one round per ``stage_open_sequence`` entry. Each round
+        asserts exactly that round's open_after select bits; every other SIB (including whatever
+        a prior apply left open, on round 1) is driven closed. Sized against ``prior_open`` --
+        the network's actual physical state entering that round. A WRITE register whose cells
+        commit in a round gets its committed value back (held), as it stood before the payload
+        scan that follows; a target's included."""
+        ops: list[Union[ShiftDR, GotoState]] = []
         prior_open = self._currently_open
-        target_open = {step.name: step.value for step in target_path}
-        # A top-level always-on target's path is empty: nothing to open, so no round, and
-        # whatever is open stays open. (stage_open_sequence answers an empty target with one
-        # all-closed round.)
+        # Only top-level always-on targets: nothing to open, so no round, and whatever is open
+        # stays open. (stage_open_sequence answers an empty target with one all-closed round.)
         rounds = (
             stage_open_sequence(self._graph, target_open, currently_open=self._currently_open)
             if target_open
@@ -394,45 +442,52 @@ class PDLInterpreter:
             ops.append(ShiftDR(len1, tdi=bits_to_int(list(reversed(bits1)))))
             ops.append(GotoState(TapState.RUN_TEST_IDLE))
             prior_open = open_after
-        opened = prior_open  # the whole path, each step with its value; more if no round ran
-        self._currently_open = opened
-
-        # Phase 2: shift the real payload, re-asserting the same (now-physical) select
-        # state, with the target's own instrument segment now spliced into the chain. Every
-        # other WRITE register on the path commits too, and gets its held value.
-        target = _find_instrument(self._graph.chain, instrument_name)
-        is_write_target = target is not None and target.direction is InstrumentDirection.WRITE
-        payload = self._pending_writes.pop(instrument_name, None)
-        if payload is None:
-            payload = self._committed_writes.get(instrument_name, 0) if is_write_target else 0
-        if is_write_target:
-            # Phase 2 always commits (see this method's own docstring) -- record it now,
-            # whether payload came from a fresh iWrite or the fallback above (re-storing the
-            # same value is a harmless no-op), so a LATER apply has a real value to fall back
-            # to instead of a bare 0.
-            self._committed_writes[instrument_name] = payload
-        pending_read = self._pending_reads.pop(instrument_name, None)
-        len2 = layout_bit_length(self._graph, opened)
-        bits2 = compose_bits(
-            self._graph, opened, opened,
-            target_instrument=instrument_name, payload_value=payload, held=self._committed_writes,
-        )
-        tdo = mask = None
-        if pending_read is not None:
-            expected, low, high = pending_read
-            offset, width = _target_layout(self._graph, opened, instrument_name)
-            if low is None:  # whole-instrument iRead (no field given) -- Stage 5's original case
-                low, high = 0, width - 1
-            expected_bits = compose_bits(
-                self._graph, opened, opened,
-                target_instrument=instrument_name, payload_value=expected << low,
-            )
-            mask_bits = _read_mask_bits(len(expected_bits), offset, low, high)
-            tdo = bits_to_int(list(reversed(expected_bits)))
-            mask = bits_to_int(list(reversed(mask_bits)))
-        ops.append(GotoState(TapState.SHIFT_DR))
-        ops.append(ShiftDR(len2, tdi=bits_to_int(list(reversed(bits2))), tdo=tdo, mask=mask))
-        ops.append(GotoState(TapState.RUN_TEST_IDLE))
-
-        self.program.extend(ops)
+        # Every path, each step with its value; more if no round ran.
+        self._currently_open = prior_open
         return ops
+
+    def _scan_payloads(self, names: list[str]) -> list[Union[ShiftDR, GotoState]]:
+        """Phase 2 of :meth:`iApply`: shift the real payloads, re-asserting the same
+        (now-physical) select state, with each target's own instrument segment now spliced into
+        the chain, and expect what the targets' pending reads name. Every other WRITE register on
+        the path commits too, and gets its held value."""
+        opened = self._currently_open
+        payloads: dict[str, int] = {}
+        for name in names:
+            target = _find_instrument(self._graph.chain, name)
+            is_write_target = target is not None and target.direction is InstrumentDirection.WRITE
+            payload = self._pending_writes.pop(name, None)
+            if payload is None:
+                payload = self._committed_writes.get(name, 0) if is_write_target else 0
+            if is_write_target:
+                # This scan always commits (see iApply's docstring) -- record it now, whether
+                # payload came from a fresh iWrite or the fallback above (re-storing the same
+                # value is a harmless no-op), so a LATER apply has a real value to fall back to
+                # instead of a bare 0.
+                self._committed_writes[name] = payload
+            payloads[name] = payload
+        bits2 = compose_bits(
+            self._graph, opened, opened, payloads=payloads, held=self._committed_writes
+        )
+
+        expected_values: dict[str, int] = {}
+        read_ranges: list[tuple[int, int]] = []
+        for name in names:
+            for expected, low, high in self._pending_reads.pop(name, ()):
+                offset, width = _target_layout(self._graph, opened, name)
+                if low is None:  # whole-instrument iRead (no field given)
+                    low, high = 0, width - 1
+                expected_values[name] = _set_bit_range(
+                    expected_values.get(name, 0), low, high, expected
+                )
+                read_ranges.append((offset + low, offset + high))
+        tdo = mask = None
+        if expected_values:
+            expected_bits = compose_bits(self._graph, opened, opened, payloads=expected_values)
+            tdo = bits_to_int(list(reversed(expected_bits)))
+            mask = bits_to_int(list(reversed(_read_mask_bits(len(bits2), read_ranges))))
+        return [
+            GotoState(TapState.SHIFT_DR),
+            ShiftDR(len(bits2), tdi=bits_to_int(list(reversed(bits2))), tdo=tdo, mask=mask),
+            GotoState(TapState.RUN_TEST_IDLE),
+        ]

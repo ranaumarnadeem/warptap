@@ -135,6 +135,7 @@ def compose_bits(
     target_sib: str | None = None,
     target_instrument: str | None = None,
     payload_value: int = 0,
+    payloads: Optional[Mapping[str, int]] = None,
     held: Optional[Mapping[str, int]] = None,
 ) -> list[int]:
     """TDI-nearest-first bit list (same convention as ``SibNetworkRegister._live_layout()``:
@@ -185,8 +186,10 @@ def compose_bits(
     ``(payload_value >> k) & 1``, nearest TDI first, matching ``sib_insert.py``'s own per-bit
     wiring order). ``target_sib`` names the target by the slot that gates it: a leaf SIB, or a
     mux whose matched arm is a leaf. ``target_instrument`` names it by instrument name, which
-    also reaches an always-on instrument. At most one of the two may be given (``ValueError``
-    otherwise); a target whose content isn't live for ``open_now`` gets nothing. A non-target
+    also reaches an always-on instrument. ``payloads`` gives any number of targets, instrument
+    name to payload, for a scan that reaches several. At most one of the three may be given
+    (``ValueError`` otherwise); a target whose content isn't live for ``open_now`` gets nothing.
+    A non-target
     WRITE instrument named in ``held`` gets its held value, LSB first like the payload, where
     its cells commit on this round's Update-DR (below). Every other content bit is ``0``:
     don't-care for a READ instrument (``bc1_shift_only.v`` has no update latch) and for a WRITE
@@ -214,11 +217,15 @@ def compose_bits(
     empty or absent, every content bit outside the target is ``0``, as before ``held``
     existed.
     """
-    if target_sib is not None and target_instrument is not None:
+    if sum(target is not None for target in (target_sib, target_instrument, payloads)) > 1:
         raise ValueError(
-            "compose_bits takes target_sib or target_instrument, not both "
-            f"(got target_sib={target_sib!r}, target_instrument={target_instrument!r})"
+            "compose_bits takes one of target_sib, target_instrument and payloads "
+            f"(got target_sib={target_sib!r}, target_instrument={target_instrument!r}, "
+            f"payloads={payloads!r})"
         )
+    if target_instrument is not None:
+        payloads = {target_instrument: payload_value}
+    target_values = payloads or {}
     open_now_map = _normalize_open(open_now)
     open_after_map = _normalize_open(open_after)
     held_values = held or {}
@@ -226,8 +233,10 @@ def compose_bits(
     def _content_bits(instrument, owner: str, gated_target: bool, commits: bool) -> list[int]:
         """``commits``: the instrument's own gate stays live across this round."""
         _require_leaf_or_nested(owner, instrument, ())
-        if gated_target or instrument.name == target_instrument:
+        if gated_target:
             value = payload_value
+        elif instrument.name in target_values:
+            value = target_values[instrument.name]
         elif (
             commits
             and instrument.direction is InstrumentDirection.WRITE

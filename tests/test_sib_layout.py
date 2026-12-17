@@ -417,6 +417,29 @@ def test_target_sib_and_target_instrument_together_raise():
         compose_bits(graph, {"sib_a": 1}, {"sib_a": 1}, target_sib="sib_a", target_instrument="a")
 
 
+@pytest.mark.parametrize("target", [{"target_sib": "sib_a"}, {"target_instrument": "a"}])
+def test_payloads_beside_another_target_raises(target):
+    graph = PhysicalGraph(chain=(SibNode("sib_a", _instrument("a", width=1)),))
+    with pytest.raises(ValueError, match="payloads"):
+        compose_bits(graph, {"sib_a": 1}, {"sib_a": 1}, payloads={"a": 1}, **target)
+
+
+def test_payloads_puts_each_targets_value_in_its_own_bits():
+    """A SIB-gated target, an always-on one, one whose SIB is closed (nothing to put) and a name
+    in no slot; one entry is target_instrument with that payload."""
+    graph = PhysicalGraph(chain=(
+        SibNode("sib_a", _instrument("a", width=3)),
+        _instrument("b", width=2),
+        SibNode("sib_c", _instrument("c", width=2)),
+    ))
+    opened = {"sib_a": 1}
+    values = {"a": 0b011, "b": 0b10, "c": 0b11, "ghost": 1}
+    assert compose_bits(graph, opened, opened, payloads=values) == [1, 1, 0, 1, 0, 1, 0]
+    assert compose_bits(graph, opened, opened, payloads={"b": 0b01}) == compose_bits(
+        graph, opened, opened, target_instrument="b", payload_value=0b01
+    )
+
+
 # --- held: a WRITE register's committed value, where this round's Update-DR commits it -------
 
 

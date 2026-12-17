@@ -66,5 +66,8 @@ pdl.iRead(0b110)
 pdl.iApply()
 ```
 
+Both arms can also be queued for one `iApply`, which then takes a scan for each (see
+[Several instruments in one apply](grouped-applies.md)).
+
 A written value survives being switched away from and back, on real hardware: confirmed by
 cross-simulating this exact scenario against real RTL.

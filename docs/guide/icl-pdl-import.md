@@ -92,7 +92,9 @@ other 14 are rejected:
 interpreter call it stands for. A `;` or a line end ends a statement, so a line can hold several.
 It reads:
 
-- `iTarget`, `iWrite`, `iRead`, `iApply`, `iRunLoop`: what `to_pdl` writes;
+- `iTarget`, `iWrite`, `iRead`, `iApply`, `iRunLoop`: what `to_pdl` writes. An `iApply` applies
+  every `iWrite` and `iRead` before it, whatever instruments they address (see
+  [Several instruments in one apply](grouped-applies.md));
 - `iNote`: accepted and ignored (it is a message for the test log, and changes nothing shifted);
 - `iProc` and `iCall`: a definition records the proc where it appears, so it must come before a
   call to it. A call binds the arguments in order, a missing one taking the default its

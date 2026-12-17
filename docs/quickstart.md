@@ -74,9 +74,10 @@ driven and a `tdo_oe` output enables the pad's tri-state instead (see
 `PDLInterpreter` is a small state machine over four commands: `iTarget` selects which
 instrument the next command addresses, `iWrite`/`iRead` queue a value to write or an expected
 value to check, and `iApply` actually emits the scan operations that retarget the network to
-that instrument and shift the value through. `iRunLoop` advances time: by default in
-Run-Test/Idle (`-tck`), or, given a real functional-clock port name, by pulsing that clock
-directly instead (see [System-clock pulsing](guide/sck-clock-pulsing.md)).
+every instrument something is queued for and shift the values through (see
+[Several instruments in one apply](guide/grouped-applies.md)). `iRunLoop` advances time: by
+default in Run-Test/Idle (`-tck`), or, given a real functional-clock port name, by pulsing that
+clock directly instead (see [System-clock pulsing](guide/sck-clock-pulsing.md)).
 
 ```python
 pdl = PDLInterpreter(graph, root)

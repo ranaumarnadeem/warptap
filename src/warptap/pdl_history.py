@@ -1,6 +1,6 @@
 """High-level PDL statement history (implementation_plan.md §7 Stage 11). ``PDLInterpreter``
 lowers straight to bit-packed :mod:`warptap.tap_ir` ops with no retained record of which
-instrument/value a given ``iApply`` actually targeted -- that information is proven
+instruments/values a given ``iApply`` actually targeted -- that information is proven
 unrecoverable from the low-level ops alone (a ``ShiftDR.tdi`` is one flat integer over the
 whole physically-open network, not a per-instrument value). ``pdl_emit.to_pdl`` needs the
 original high-level intent, so :class:`PDLInterpreter` additionally records one of these per
@@ -48,7 +48,8 @@ class PdlRunLoopStmt(NamedTuple):
 
 
 class PdlApplyStmt(NamedTuple):
-    """``iApply;`` -- carries no data of its own."""
+    """``iApply;`` -- carries no data of its own: it applies every :class:`PdlWriteStmt` and
+    :class:`PdlReadStmt` since the one before it, each with its own ``iTarget``."""
 
 
 PdlStatement = Union[PdlTargetStmt, PdlWriteStmt, PdlReadStmt, PdlRunLoopStmt, PdlApplyStmt]

@@ -13,7 +13,8 @@ On every cycle the two must agree on all of those and on each WRITE register's c
 the RTL's read off ``ctrl_seen``, so after every Update-DR too. Checking only at the end would
 miss a lost held value: a register that commits 0 in an opening round and gets its value back
 in the next scan ends with the right value, but drives a glitch onto its signal between the two
-scans. Reads go through ``pdl_verify.check_reads`` on the RTL's TDO. READ registers are fixed
+scans. Reads go through ``pdl_verify.check_reads`` on the RTL's TDO. The same network is also
+written and read back with every register in one iApply. READ registers are fixed
 stubs, except in the test that reads a real signal. The over-shift probe is checked on raw TDO,
 with no model.
 """
@@ -314,6 +315,19 @@ class _Program:
         self.ops += self.pdl.iApply()
         self.applies.append((name, write, len(to_cycles(self.ops)) - 1))
 
+    def apply_together(
+        self, *, writes: Optional[dict] = None, reads: Optional[dict] = None
+    ) -> list:
+        """Queue every write, then every read, instrument name -> value, and apply them all with
+        one iApply; its ops."""
+        for values, command in ((writes, self.pdl.iWrite), (reads, self.pdl.iRead)):
+            for name, value in (values or {}).items():
+                self.pdl.iTarget(name)
+                command(value)
+        ops = self.pdl.iApply()
+        self.ops += ops
+        return ops
+
     def wait(self, count: int) -> None:
         self.pdl.iRunLoop(count)
         self.ops.append(self.pdl.program[-1])
@@ -544,6 +558,63 @@ def test_a_written_always_on_register_keeps_its_signal_through_other_targets(
     _assert_written_values_only(program, run)
     updates = sum(sample.tap[4] for sample in run.samples[shows:])
     assert updates > 3 * len(_RETARGETS)
+
+
+# --- several instruments in one iApply -----------------------------------------------------------
+
+# One value per WRITE register of _held_chain, in the order they are queued: arm_w and arm_aon are
+# on different arms of mux_m, so the apply takes two payload scans, the first for arm_w and the
+# rest, the second for arm_aon.
+_TOGETHER = {"t": 0b01, "arm_w": 0b10, "ctl": 0b101, "arm_aon": 0b11, "seg": 0b011, "w": 0b10}
+_CAPTURED = {"u": 0b10, "q": 1, "aon_r": 0b01}  # what its READ registers capture
+
+
+def _compared_bits(ops: list) -> int:
+    return sum(bin(op.mask).count("1") for op in ops if isinstance(op, ShiftDR) and op.mask)
+
+
+def test_one_apply_writes_every_register_and_one_reads_them_all_back(
+    held_design, fixtures_dir, iverilog_command, vvp_command
+):
+    """Six WRITE registers, SIB-gated, always on and in both arms of a mux, written by one
+    iApply, then read back by another together with the three READ registers. On the RTL every
+    register's signal changes once, from 0 to the value written, and both scans that check the
+    reads pass, with every register's bits compared."""
+    program = _Program(held_design)
+    program.apply_together(writes=_TOGETHER)
+    read_ops = program.apply_together(reads={**_TOGETHER, **_CAPTURED})
+    widths = {i.name: i.width for i in iter_instruments(held_design.graph.chain)}
+    assert _compared_bits(read_ops) == sum(widths.values())
+
+    run = _cross_simulate(
+        held_design, [("ops", program.ops)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    assert [r.passed for r in check_reads(program.ops, run.observed)] == [True, True]
+    assert run.committed[-1] == _TOGETHER
+    for name, value in _TOGETHER.items():
+        seen = [row[name] for row in run.committed]
+        changes = [now for before, now in zip(seen, seen[1:]) if now != before]
+        assert (seen[0], changes) == (0, [value]), name
+
+
+@pytest.mark.parametrize("wrong", [*_TOGETHER, *_CAPTURED])
+def test_one_wrong_value_among_the_reads_of_an_apply_fails_on_the_rtl(
+    wrong, held_design, fixtures_dir, iverilog_command, vvp_command
+):
+    """The check above can fail, and for any of the instruments: up to 0.0.9 only the last one
+    queued was compared."""
+    expected = {**_TOGETHER, **_CAPTURED}
+    expected[wrong] ^= 1
+    program = _Program(held_design)
+    program.apply_together(writes=_TOGETHER)
+    program.apply_together(reads=expected)
+
+    run = _cross_simulate(
+        held_design, [("ops", program.ops)], fixtures_dir, iverilog_command, vvp_command
+    )
+
+    assert sorted(r.passed for r in check_reads(program.ops, run.observed)) == [False, True]
 
 
 def test_without_held_values_the_rtl_shows_the_lost_value(

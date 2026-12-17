@@ -34,4 +34,5 @@ queued that same batch, preserves the other fields' own last-committed values in
 zeroing them: `PDLInterpreter` tracks each `WRITE`-direction instrument's own last-known
 committed value across calls, so a sub-field write only ever touches the bits it names.
 `iRead(expected, field=...)` works the same way for the read side, masking in only the named
-sub-range so the rest of the instrument's content is don't-care for that check.
+sub-range so the rest of the instrument's content is don't-care for that check. Reads of several
+fields queued for one `iApply` are all checked.

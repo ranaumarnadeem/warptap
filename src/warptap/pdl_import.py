@@ -39,7 +39,8 @@ other commands (``iPrefix``, ``iReset``, ``iScan``, ``iOverrideScanInterface``, 
 ``iRelease``, ``iMerge``, ``iClock``, ``iClockOverride``, ``iState``, ``iUseProcNameSpace``), the
 other top-level definitions (``iPDLLevel``, ``iProcsForModule``), an ``iCall`` on an instance
 path or in a namespace (the interpreter's names aren't scoped by instance), and the sub-forms
-the interpreter has no equivalent for: ``iApply -together`` (no batched apply), ``iRunLoop -time``
+the interpreter has no equivalent for: ``iApply -together`` (a plain ``iApply`` applies everything
+queued, but in more than one scan where one can't reach it all), ``iRunLoop -time``
 (cycle counts only), and an ``iWrite``/``iRead`` value that is an enum name, missing, or has
 ``x`` bits.
 """
@@ -212,8 +213,8 @@ class _Replay:
         if apply_ is not None:
             if apply_.getChildCount() > 1:  # 'iApply' WS '-together'
                 raise PdlImportError(
-                    f"{stmt!r}: iApply -together isn't supported (the interpreter has no "
-                    "batched apply)"
+                    f"{stmt!r}: iApply -together isn't supported (a plain iApply applies every "
+                    "queued iWrite and iRead, in one scan where one can reach them all)"
                 )
             self.interp.iApply()
             return

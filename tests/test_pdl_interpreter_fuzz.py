@@ -1,22 +1,26 @@
 """A seeded fuzz test of PDLInterpreter against the Python model. Random valid networks mix leaf
 and hierarchy SIBs, ScanMuxes (2 or 3 arms, each a leaf or a nested chain) and always-on READ
 and WRITE registers at every level. Random programs of iTarget, iWrite and iRead (whole or by
-field) and iApply play on TapModel + SibNetworkRegister as each iApply emits its ops.
+field) and iApply play on TapModel + SibNetworkRegister as each iApply emits its ops. Any
+number of instruments are queued between two applies, so most applies have several targets.
 
 The test tracks on its own, without the interpreter: each WRITE register's value (the last
-write applied to it, else 0), each instrument's pending write and read, and each instrument's
-path (the SIBs and mux arms that must be open for it to be on the scan path). Every scan
-shifts the model's live length, and after every Update-DR each WRITE register in the model
-holds its tracked value: the old one through an apply's opening rounds, the target's new one
-from the payload scan on. A WRITE register that commits in an opening round commits again in
-the payload scan, so a value lost in the first and put back by the second shows only here,
-between the scans; on silicon it is a glitch on the signal the register drives. After every
-iApply: the interpreter's open map is the model's select state, with the model's live length
-(layout_bit_length), and the apply took one scan per level of the target's path that wasn't
-open yet, then the payload's. Every iRead expects what the test tracked: a READ register's
-capture value, a WRITE register's committed value at the read's Capture-DR (the old one when
-the same apply also writes it); a few expect one bit wrong on purpose and must fail.
-check_reads on the whole program gives exactly that.
+write applied to it, else 0), each instrument's pending write and the bits it is read in, and
+each instrument's path (the SIBs and mux arms that must be open for it to be on the scan path).
+An apply's targets are everything queued, or the current scope when nothing is; they share one
+payload scan, but for targets on different arms of a mux, which take the first scan they fit
+in. Every scan shifts the model's live length, and after every Update-DR each WRITE register in
+the model holds its tracked value: the old one through the opening rounds, the new one from the
+payload scan that reaches it on. A WRITE register that commits in an opening round commits
+again in the payload scan, so a value lost in the first and put back by the second shows only
+here, between the scans; on silicon it is a glitch on the signal the register drives. After
+every iApply: nothing is queued, the interpreter's open map is the model's select state, with
+the model's live length (layout_bit_length), and each payload scan came after one round per
+level of its targets' paths that wasn't open yet. Every iRead expects what the test tracked: a
+READ register's capture value, a WRITE register's committed value before the apply, also when
+the same apply writes it; a few expect one bit wrong on purpose, and the scan that checks them
+must fail. A scan's mask has exactly the bits that were read. check_reads on the whole program
+gives exactly that.
 
 An arm can claim value 0, the one a mux holds after a reset and after any scan that doesn't
 name it: its content is then on the path with nothing opened.
@@ -46,7 +50,7 @@ from warptap.pdl_verify import check_reads
 from warptap.sib_layout import layout_bit_length
 from warptap.sib_model import SibNetworkRegister
 from warptap.tap_fsm import TapState
-from warptap.tap_ir import GotoState, ShiftDR, ShiftIR
+from warptap.tap_ir import GotoState, ShiftIR
 from warptap.tap_ir_play import play
 from warptap.tap_model import OPCODE_IJTAG_ACCESS, Instruction, TapModel
 
@@ -63,7 +67,7 @@ _SELECT = [
 
 _SEEDS = range(10)
 _PROGRAMS_PER_SEED = 30
-_STEPS = 80
+_STEPS = 100
 _MAX_DEPTH = 3
 
 
@@ -233,6 +237,32 @@ def _field(rng: random.Random, instrument: InstrumentNode):
     return None
 
 
+def _shared_scans(targets: list, paths: dict) -> list[tuple[list, dict]]:
+    """The payload scans an apply with ``targets`` (in queue order) takes: each one's targets,
+    and what must be open for them, slot name -> (depth, value). Two targets can't share a scan
+    when their paths have one mux on different arms."""
+    scans: list[tuple[list, dict]] = []
+    for name in targets:
+        needs = {slot: (depth, value) for depth, (slot, value) in enumerate(paths[name])}
+        fits = [s for s in scans if not any(s[1].get(k, v) != v for k, v in needs.items())]
+        if not fits:
+            fits = [([], {})]
+            scans.append(fits[0])
+        fits[0][0].append(name)
+        fits[0][1].update(needs)
+    return scans
+
+
+def _opening_rounds(needs: dict, before: dict) -> int:
+    """How many rounds open ``needs`` from the select state ``before``: one per level, from the
+    first that has to change to the last. A mux wanted at 0 past that is there once the levels
+    above it are open."""
+    change = [depth for slot, (depth, value) in needs.items() if before[slot] != value]
+    if not change:
+        return 0
+    return max(change + [depth for depth, value in needs.values() if value]) - min(change) + 1
+
+
 def _run_program(rng: random.Random, graph: PhysicalGraph, counts: Counter, context: str) -> None:
     instruments = {ins.name: ins for ins in iter_instruments(graph.chain)}
     names = sorted(instruments)
@@ -251,8 +281,9 @@ def _run_program(rng: random.Random, graph: PhysicalGraph, counts: Counter, cont
 
     committed = {name: 0 for name, ins in instruments.items() if ins.direction is _WRITE}
     pending_write: dict = {}
-    pending_read: dict = {}  # name -> whether the read should pass
-    reads: list = []  # whether each read, in program order, should pass
+    pending_read: dict = {}  # name -> {bit: whether the value expected of it is right}
+    queued: list = []  # every instrument with a pending write or read, in queue order
+    reads: list = []  # whether each scan that checks a read, in program order, should pass
     log: list = []
     scope = None
 
@@ -261,7 +292,7 @@ def _run_program(rng: random.Random, graph: PhysicalGraph, counts: Counter, cont
 
     for _ in range(_STEPS):
         roll = rng.random()
-        if scope is None or roll < 0.25:
+        if scope is None or roll < 0.35:
             scope = rng.choice(names)
             pdl.iTarget(scope)
             log.append(f"iTarget {scope}")
@@ -271,67 +302,77 @@ def _run_program(rng: random.Random, graph: PhysicalGraph, counts: Counter, cont
         low, high = (0, ins.width - 1) if field is None else (field.low_bit, field.high_bit)
         mask = (1 << (high - low + 1)) - 1
         field_name = None if field is None else field.name
-        if roll < 0.45:
+        if roll < 0.6:
             value = rng.randrange(mask + 1)
             pdl.iWrite(value, field=field_name)
             base = pending_write.get(scope, committed.get(scope, 0))
             pending_write[scope] = (base & ~(mask << low)) | (value << low)
+            queued += [scope] if scope not in queued else []
             log.append(f"iWrite {value:#b} field={field_name}")
-        elif roll < 0.65:
+        elif roll < 0.85:
             current = committed[scope] if ins.direction is _WRITE else ins.capture_value
             expected = (current >> low) & mask
-            right = rng.random() >= 0.05
-            if not right:
-                expected ^= 1 << rng.randrange(high - low + 1)
+            wrong = 1 << rng.randrange(high - low + 1) if rng.random() < 0.05 else 0
+            expected ^= wrong
             pdl.iRead(expected, field=field_name)
-            pending_read[scope] = right
-            note = "" if right else " (wrong on purpose)"
+            counts["read_again"] += scope in pending_read
+            for k in range(high - low + 1):  # a later read of the same bit replaces this one
+                pending_read.setdefault(scope, {})[low + k] = not (wrong >> k) & 1
+            queued += [scope] if scope not in queued else []
+            note = " (wrong on purpose)" if wrong else ""
             log.append(f"iRead {expected:#b} field={field_name}{note}")
         else:
-            path = paths[scope]
-            before = _select_state(graph.chain, reg._slots)
-            leading_open = 0
-            while leading_open < len(path) and before[path[leading_open][0]] == path[leading_open][1]:
-                leading_open += 1
-            old = dict(committed)
-            write = pending_write.pop(scope, None)
-            if ins.direction is _WRITE and write is not None:
-                committed[scope] = write & ((1 << ins.width) - 1)
-            if scope in pending_read:
-                reads.append(pending_read.pop(scope))
+            targets = queued or [scope]
+            shared = _shared_scans(targets, paths)
+            queued = []
             ops = pdl.iApply()
             log.append("iApply")
+            assert (pdl._pending_writes, pdl._pending_reads) == ({}, {}), where()
             counts["applies"] += 1
-            counts[kinds[scope]] += 1
-            counts["through_value_0"] += any(v == 0 for _, v in path)
+            counts["several_targets"] += len(targets) > 1
+            counts["several_scans"] += len(shared) > 1
+            for name in targets:
+                counts[kinds[name]] += 1
+                counts["through_value_0"] += any(v == 0 for _, v in paths[name])
 
-            # A mux wanted at 0 at the end of the path is there once the levels above are open.
-            levels = len(path)
-            while levels > leading_open and path[levels - 1][1] == before[path[levels - 1][0]] == 0:
-                levels -= 1
-            scans = [op for op in ops if isinstance(op, ShiftDR)]
-            assert len(scans) == levels - leading_open + 1, where()
             # Scan by scan: each shifts the model's live length, and each Update-DR leaves every
-            # WRITE register as it was, the target's included, but the last one, the payload
-            # scan's, which commits the target's new value.
-            done = 0
-            for op in ops:
-                if isinstance(op, ShiftDR):
-                    assert op.bits == len(reg._live_layout()), where()
-                    done += 1
-                observed += play(tap, [op])
-                if isinstance(op, GotoState) and op.state is TapState.RUN_TEST_IDLE:
-                    want = committed if done == len(scans) else old
-                    assert _committed(graph.chain, reg._slots) == want, f"scan {done}: {where()}"
-            after = _select_state(graph.chain, reg._slots)
+            # WRITE register as it was, the targets included, but a payload scan's, which
+            # commits its targets' new values.
+            left = iter(ops)
+            for reached, needs in shared:
+                rounds = _opening_rounds(needs, _select_state(graph.chain, reg._slots))
+                for k in range(rounds + 1):
+                    to_shift, scan, to_idle = next(left), next(left), next(left)
+                    assert (to_shift.state, to_idle.state) == (
+                        TapState.SHIFT_DR, TapState.RUN_TEST_IDLE
+                    ), where()
+                    assert scan.bits == len(reg._live_layout()), where()
+                    checked: dict = {}
+                    if k == rounds:
+                        for name in reached:
+                            width = instruments[name].width
+                            write = pending_write.pop(name, None)
+                            if name in committed and write is not None:
+                                committed[name] = write & ((1 << width) - 1)
+                            for bit, right in pending_read.pop(name, {}).items():
+                                checked[name, bit] = right
+                    assert bin(scan.mask or 0).count("1") == len(checked), where()
+                    if checked:
+                        reads.append(all(checked.values()))
+                    observed += play(tap, [to_shift, scan, to_idle])
+                    assert _committed(graph.chain, reg._slots) == committed, where()
+                after = _select_state(graph.chain, reg._slots)
+                assert all(after[slot] == value for slot, (_, value) in needs.items()), where()
+            assert next(left, None) is None, where()
+
             named = {slot: v for slot, v in pdl._currently_open.items() if v}
             assert named == {slot: v for slot, v in after.items() if v}, where()
             live = reg._live_layout()
             assert layout_bit_length(graph, pdl._currently_open) == len(live), where()
-            # A WRITE register on the path now was on it for the payload scan, whose Update-DR
-            # committed it: held was what kept its value, when it had one to keep.
+            # A WRITE register on the path now was on it for the last payload scan, whose
+            # Update-DR committed it: held was what kept its value, when it had one to keep.
             on_path = {write_cells.get(id(ref.slot)) for ref in live if ref.bit is not None}
-            if any(committed[n] for n in on_path - {None, scope}):
+            if any(committed[n] for n in on_path - {None, *shared[-1][0]}):
                 counts["held_kept_a_value"] += 1
 
     results = check_reads(_SELECT + pdl.program, observed)
@@ -354,3 +395,6 @@ def test_random_programs_on_random_networks_match_the_model(seed):
     assert counts["through_value_0"] >= 20, counts
     assert counts["reads"] >= 150, counts
     assert counts["held_kept_a_value"] >= 50, counts
+    assert counts["several_targets"] >= 100, counts
+    assert counts["several_scans"] >= 20, counts
+    assert counts["read_again"] >= 20, counts
