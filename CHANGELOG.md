@@ -5,6 +5,8 @@ implementation stage.
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-18
+
 ### Added
 
 - **The JTAG integrity program tests each WRITE register's commit gate and capture**
