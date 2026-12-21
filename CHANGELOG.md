@@ -5,6 +5,8 @@ implementation stage.
 
 ## [Unreleased]
 
+## [0.0.11] - 2026-12-21
+
 ### Added
 
 - **IEEE 1500 wrappers behind the TAP** (`warptap.wsp_tap`), the IEEE 1687 way. A chain of
