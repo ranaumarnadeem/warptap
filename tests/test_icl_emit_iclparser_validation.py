@@ -359,3 +359,19 @@ def test_scan_mux_arm_gating_a_nested_hierarchy_sib_is_structurally_valid_and_re
         path = _write_icl(icl_text, Path(tmpdir))
         ij = icl_parser_module("chip", [str(path)])  # must NOT raise at all
     assert ij is not None
+
+
+def test_a_1500_wrapper_chain_behind_a_sib_is_structurally_valid(icl_parser_module):
+    """A 1500 wrapper chain (warptap.wsp_tap): its ScanMux, the wrappers' WIRs (a register
+    that keeps its shift stage at capture, and its update stage) and WBYs."""
+    from warptap.icl_model import Wsp1500Link
+    from warptap.wsp1500_model import Wrapper1500
+    from warptap.wsp_tap import wsp_segment
+
+    sib, tree = wsp_segment(
+        "wsp", (Wrapper1500("u_a", ()), Wrapper1500("u_b", ())), Wsp1500Link()
+    )
+    graph = PhysicalGraph(chain=(sib,))
+    icl_text = to_icl(graph, ModuleInstance("my_chip", children=tree), include_access_link=False)
+    assert "Module warptap_instr_u_a_WIR" in icl_text
+    _assert_structurally_valid(icl_text, "my_chip", icl_parser_module)

@@ -115,3 +115,39 @@ and play it, and `WspIntegrityProgram.from_json` reads it back. `check_wsp_integ
 observed)` returns the (step, point) pairs where what was measured differs from a care bit;
 `replay_wsp_program(program, design)` produces the values the model gives, which is how a changed
 or faulty wrapper is compared against the program.
+
+## Behind the TAP
+
+On a SoC the wrappers' WSPs usually aren't pins: IEEE 1687 puts them behind the 1149.1 TAP.
+`wsp_segment` (`warptap.wsp_tap`) makes a chain of wrappers -- WSI to the first, each WSO to
+the next WSI, the other signals shared, as `Wsp1500Chain` runs them -- a segment of the IJTAG
+network behind a SIB:
+
+```python
+from warptap.icl_model import PhysicalGraph, ModuleInstance, Wsp1500Link
+from warptap.wsp_tap import wsp_segment
+
+sib, tree = wsp_segment("wsp", wrappers, Wsp1500Link(wrstn="wrst", inverted=frozenset({"wrstn"})))
+graph = PhysicalGraph(chain=(sib,))
+root = ModuleInstance("soc_top", children=tree)
+insert_sib_network(netlist, "soc_top", graph)
+```
+
+The segment is a ScanMux with a `link`, the wrappers' own SelectWIR mux: its 1-bit select
+register drives SelectWIR, value 1 puts the WIRs on the scan path (the first wrapper's
+nearest TDI), value 0 the WBYs. Both are the host's registers (`external` instruments; no
+cells are inserted for them). `rtl/wsp_link.v` connects the rest: WSI from the network, WSO
+back into it, ShiftWR and CaptureWR from the TAP's Shift-DR and Capture-DR while the segment
+is live, UpdateWR from Update-DR only while the mux stays on the WIRs, WRCK from TCK and WRSTN
+from the network's reset. `Wsp1500Link` names the host's ports and which of them reach the
+wrappers through an inverter; the network drives those in place of their old drivers.
+
+PDL then sets each wrapper's instruction like any register: `iTarget u_a.WIR; iWrite 0b010;
+iApply`. A WIR takes its update on WRCK's falling edge inside Update-DR and keeps its shift
+stage at Capture-DR (`captures=False`), which the model follows. The integrity program tests
+the SIB, both arms and every WIR and WBY.
+
+Only the parallel instructions and WS_BYPASS keep the WBYs on WSO. A serial one (WS_EXTEST,
+WS_INTEST) would put the boundary register there, a length the network doesn't model: PDL
+refuses to write one (`forbidden`), and so does `check_parallel`. The ICL writes the WIRs and
+WBYs as plain registers; reading it back gives those, not the link.

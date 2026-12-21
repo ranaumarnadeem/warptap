@@ -78,6 +78,17 @@ class InstrumentNode(NamedTuple):
     # a signal from another clock domain. A capture then shows the signal as it was two TCK
     # edges earlier.
     capture_sync: bool = False
+    # The register's cells are the host's, not warptap's: an IEEE 1500 wrapper's WIR or WBY,
+    # reached through a ScanMuxNode with a ``link`` (:class:`Wsp1500Link`). Insertion adds no
+    # cells for it.
+    external: bool = False
+    # WRITE only: False for a register whose shift stage keeps its value at Capture-DR (a
+    # 1500 WIR) instead of loading its last commit.
+    captures: bool = True
+    # WRITE only: values the register must never commit (a 1500 WIR's serial instructions,
+    # behind the TAP): PDL refuses to write one, and the integrity program to build one that
+    # would commit one.
+    forbidden: frozenset = frozenset()
 
 
 class SibNode(NamedTuple):
@@ -142,6 +153,36 @@ class ScanMuxNode(NamedTuple):
     mux_name: str
     select_width: int
     arms: tuple[ScanArm, ...]
+    # The host's IEEE 1500 wrapper chain this mux reaches (:class:`Wsp1500Link`): the mux is
+    # the wrappers' own SelectWIR mux, its select register drives SelectWIR, and its arms are
+    # the wrappers' WIRs (value 1) and WBYs (value 0), external registers. None: a plain mux.
+    link: Optional["Wsp1500Link"] = None
+
+
+class Wsp1500Link(NamedTuple):
+    """The host's ports of a chain of IEEE 1500 wrappers (WSI to the first, each WSO to the
+    next WSI, the last WSO out; the other WSP signals shared), which a :class:`ScanMuxNode`
+    reaches: insertion drives ``wsi`` from the mux's ``nested_si``, reads ``wso`` back as both
+    arms' scan-out, drives ``selectwir`` from the mux's select register, ShiftWR, CaptureWR and
+    UpdateWR from the TAP's DR strobes while the mux is in the scan path (UpdateWR only while
+    it stays on the WIRs across the edge), WRCK from TCK and WRSTN from the network's reset.
+    Each name is a port of the host module: ``wso`` an input-side net the network reads, the
+    rest outputs the network drives in place of their old drivers."""
+
+    wsi: str = "wsi"
+    wso: str = "wso"
+    selectwir: str = "selectwir"
+    shiftwr: str = "shiftwr"
+    capturewr: str = "capturewr"
+    updatewr: str = "updatewr"
+    wrck: str = "wrck"
+    wrstn: str = "wrstn"
+    # The roles (``icl_emit_1500.ROLES`` names) whose host port reaches the wrappers through
+    # an inverter: the network drives (or reads) that port at the opposite level.
+    inverted: frozenset = frozenset()
+
+    def port(self, role: str) -> str:
+        return getattr(self, role)
 
 
 # One slot of a chain: a SIB, a mux, or an always-on instrument (see InstrumentNode).
@@ -294,11 +335,59 @@ def validate_physical_graph(graph: PhysicalGraph) -> None:
             _require_leaf_xor_nested(
                 f"ScanMux {mux.mux_name!r} arm {arm_index}", arm.instrument, arm.nested
             )
+            if mux.link is not None:
+                _check_linked_arm(mux, arm, arm_index)
+                continue
             for child in arm.nested:
                 _walk_slot(child)
+        if mux.link is not None:
+            values = sorted(arm.values[0] for arm in mux.arms)
+            if mux.select_width != 1 or values != [0, 1]:
+                raise ICLModelError(
+                    f"ScanMux {mux.mux_name!r} reaches a 1500 wrapper chain: it has a 1-bit "
+                    "select and two arms, 1 for the WIRs and 0 for the WBYs"
+                )
+            counts = {len(_arm_registers(arm)) for arm in mux.arms}
+            if len(counts) != 1:
+                raise ICLModelError(
+                    f"ScanMux {mux.mux_name!r}: one WIR and one WBY per wrapper"
+                )
+
+    def _check_linked_arm(mux: ScanMuxNode, arm: ScanArm, arm_index: int) -> None:
+        wir = arm.values[0] == 1
+        for register in _arm_registers(arm):
+            if not isinstance(register, InstrumentNode) or not register.external:
+                raise ICLModelError(
+                    f"ScanMux {mux.mux_name!r} arm {arm_index} reaches a 1500 wrapper "
+                    "chain: it holds the wrappers' own registers (external instruments) only"
+                )
+            wanted = InstrumentDirection.WRITE if wir else InstrumentDirection.READ
+            if register.direction is not wanted or (not wir and register.width != 1):
+                raise ICLModelError(
+                    f"ScanMux {mux.mux_name!r}: {register.name!r} on arm {arm.values[0]} "
+                    "is not a " + ("WIR (WRITE)" if wir else "WBY (1-bit READ)")
+                )
 
     for top in graph.chain:
         _walk_slot(top)
+
+    linked = {
+        ins.name
+        for slot in _linked_muxes(graph.chain)
+        for arm in slot.arms
+        for ins in _arm_registers(arm)
+    }
+    for instrument in iter_instruments(graph.chain):
+        if instrument.external and instrument.name not in linked:
+            raise ICLModelError(
+                f"instrument {instrument.name!r} is external: only a ScanMux with a link "
+                "(a 1500 wrapper chain) reaches one"
+            )
+        if not instrument.captures and instrument.direction is not InstrumentDirection.WRITE:
+            raise ICLModelError(
+                f"instrument {instrument.name!r}: only a WRITE register can keep its shift "
+                "stage at Capture-DR (captures=False)"
+            )
 
     # PDL targets, the dotted-address tree and held values all key an instrument by its name.
     seen_instruments: set[str] = set()
@@ -311,6 +400,24 @@ def validate_physical_graph(graph: PhysicalGraph) -> None:
         seen_instruments.add(instrument.name)
 
 
+def _arm_registers(arm: ScanArm) -> tuple:
+    """An arm's content as a tuple of slots: its instrument, or its nested chain."""
+    return (arm.instrument,) if arm.instrument is not None else arm.nested
+
+
+def _linked_muxes(chain: tuple) -> Iterator[ScanMuxNode]:
+    """Every ScanMuxNode with a ``link`` in ``chain``, nested chains included."""
+    for slot in chain:
+        if isinstance(slot, ScanMuxNode):
+            if slot.link is not None:
+                yield slot
+            else:
+                for arm in slot.arms:
+                    yield from _linked_muxes(arm.nested)
+        elif isinstance(slot, SibNode):
+            yield from _linked_muxes(slot.nested)
+
+
 class ModuleInstance(NamedTuple):
     """One node in the module-instantiation tree (§3.2 structure 2) -- pure lexical
     containment for dotted addressing only. v1's tree is flat by construction (every
@@ -319,6 +426,14 @@ class ModuleInstance(NamedTuple):
 
     name: str
     children: tuple["ModuleInstance", ...] = ()
+    # The instrument this node addresses, when it isn't ``name``: an IEEE 1500 wrapper's
+    # ``u_a.WIR`` is the instrument ``u_a.WIR`` (instrument names are global, ``WIR`` alone
+    # would repeat in every wrapper).
+    instrument: Optional[str] = None
+
+    @property
+    def instrument_name(self) -> str:
+        return self.instrument if self.instrument is not None else self.name
 
 
 class ICLAddressError(WarptapError):

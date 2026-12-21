@@ -469,6 +469,37 @@ def _render_aliases(aliases, register_name: str) -> list:
     return lines
 
 
+def _render_external_wir(instrument: InstrumentNode) -> str:
+    """An IEEE 1500 wrapper's WIR, the host's own cells, reached through the 1500 link
+    (``rtl/wsp_link.v``): a shift stage that keeps its value at Capture-DR (a self
+    ``CaptureSource``) and an update stage, the instruction in force, which drives the wrapper
+    and no host port of the network's (so no ``DataOutPort``)."""
+    module_name = f"{INSTRUMENT_MODULE_PREFIX}{instrument.name}"
+    width = instrument.width
+    bits = f"[{width - 1}:0]"
+    scan_bits = _scan_register_range(width)
+    so_source = _scan_port_bit_ref("SR", width, width - 1)
+    return (
+        f"Module {module_name} {{\n"
+        "    // An IEEE 1500 wrapper's WIR, the host's own cells, reached through the 1500\n"
+        "    // link (rtl/wsp_link.v): SelectWIR from the ScanMux's select, WRCK from TCK.\n"
+        "    ScanInPort SI;\n"
+        f"    ScanOutPort SO {{ Source {so_source}; }}\n"
+        "\n"
+        f"    ScanRegister SR{scan_bits} {{\n"
+        "        ScanInSource SI;\n"
+        f"        CaptureSource SR{scan_bits};  // the WIR keeps its shift stage at capture\n"
+        f"        ResetValue {width}'b0;\n"
+        "    }\n"
+        f"    DataRegister DR{bits} {{\n"
+        f"        WriteDataSource SR{bits};\n"
+        "        WriteEnSource 1'b1;\n"
+        f"        ResetValue {width}'b0;  // WS_BYPASS\n"
+        "    }\n"
+        "}"
+    )
+
+
 def render_instrument_module(instrument: InstrumentNode) -> str:
     """One ``Module`` block per distinct instrument, instantiated once (v1: exactly one
     instance per instrument, wherever it sits: behind its SIB, as a mux arm's instrument, or,
@@ -503,6 +534,8 @@ def render_instrument_module(instrument: InstrumentNode) -> str:
     width = instrument.width
 
     if instrument.direction is InstrumentDirection.WRITE:
+        if instrument.external:
+            return _render_external_wir(instrument)
         if not instrument.signal_bits:
             raise IclEmitError(
                 f"instrument {name!r} is a WRITE instrument with no signal_bits -- nothing "
@@ -557,6 +590,12 @@ def render_instrument_module(instrument: InstrumentNode) -> str:
             f"    // CaptureSource fans out from real host port bit(s): "
             + ", ".join(f"{b.port_name}[{b.bit}]" for b in instrument.signal_bits)
             + "\n"
+        )
+    elif instrument.external:
+        capture_source = None
+        binding_comment = (
+            "    // An IEEE 1500 wrapper's WBY, the host's own cell, reached through the 1500\n"
+            "    // link (rtl/wsp_link.v): it captures 0.\n"
         )
     else:
         capture_source = None

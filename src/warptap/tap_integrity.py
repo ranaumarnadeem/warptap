@@ -961,7 +961,7 @@ def _dotted_address(root: ModuleInstance, name: str) -> str:
     def walk(node: ModuleInstance, prefix: str) -> None:
         for child in node.children:
             dotted = f"{prefix}.{child.name}" if prefix else child.name
-            if child.name == name:
+            if child.instrument_name == name:
                 paths.append(dotted)
             walk(child, dotted)
 
@@ -1201,6 +1201,15 @@ def _integrity_tests(
             opened = {}  # network_hold closes every SIB
 
         writes = [i for i in instruments.values() if i.direction is InstrumentDirection.WRITE]
+        for ins in writes:
+            ones = (1 << ins.width) - 1
+            committed = {ones, 0, _alternating(ins.width), _alternating(ins.width) ^ ones}
+            clash = sorted(committed & set(ins.forbidden))
+            if clash:
+                raise TapIntegrityError(
+                    f"{ins.name}'s tests would commit {', '.join(f'{v:#b}' for v in clash)}, "
+                    "which it must never take"
+                )
         # write_gate and the interpreter start from an all-closed network with every WRITE
         # register 0. network_hold, or the close scan here, leaves it all closed, and the tests
         # before commit nothing but 0: their scans feed 0 into all the content on their path, so

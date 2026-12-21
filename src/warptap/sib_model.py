@@ -85,7 +85,9 @@ def _capture_cells(cells) -> None:
     ``shift_ff <= po``, reading back the last commit), a READ instrument's its
     ``capture_value``. Ungated: neither cell gates ``capture_dr`` on ``select``."""
     if cells.direction is InstrumentDirection.WRITE:
-        cells.inst_shift_ff = list(cells.inst_po)
+        if cells.captures:
+            cells.inst_shift_ff = list(cells.inst_po)
+        # else a 1500 WIR: its shift stage keeps what it holds
     else:
         cells.inst_shift_ff = [(cells.capture_value >> k) & 1 for k in range(cells.width)]
 
@@ -115,7 +117,7 @@ class _SlotState:
     __slots__ = (
         "sib_name", "sib_shift_ff", "sib_po",
         "children",  # the nested chain's slot states for a hierarchy slot, None for a leaf
-        "width", "capture_value", "direction", "inst_shift_ff", "inst_po",  # leaf-only
+        "width", "capture_value", "direction", "captures", "inst_shift_ff", "inst_po",  # leaf
     )
 
     def __init__(self, node: SibNode):
@@ -124,13 +126,14 @@ class _SlotState:
         self.sib_po = 0
         if node.nested:
             self.children: Optional[List] = _make_chain(node.nested)
-            self.width = self.capture_value = self.direction = None
+            self.width = self.capture_value = self.direction = self.captures = None
             self.inst_shift_ff = self.inst_po = None
         elif node.instrument is not None:
             self.children = None
             self.width = node.instrument.width
             self.capture_value = node.instrument.capture_value
             self.direction = node.instrument.direction
+            self.captures = node.instrument.captures
             self.inst_shift_ff = [0] * self.width
             self.inst_po = [0] * self.width  # WRITE-direction only; unused (stays 0) for READ
         else:
@@ -147,20 +150,21 @@ class _ArmState:
 
     __slots__ = (
         "values", "children",  # the nested chain's slot states for a hierarchy arm, else None
-        "width", "capture_value", "direction", "inst_shift_ff", "inst_po",  # leaf-only
+        "width", "capture_value", "direction", "captures", "inst_shift_ff", "inst_po",  # leaf
     )
 
     def __init__(self, arm: ScanArm):
         self.values = arm.values
         if arm.nested:
             self.children: Optional[List] = _make_chain(arm.nested)
-            self.width = self.capture_value = self.direction = None
+            self.width = self.capture_value = self.direction = self.captures = None
             self.inst_shift_ff = self.inst_po = None
         elif arm.instrument is not None:
             self.children = None
             self.width = arm.instrument.width
             self.capture_value = arm.instrument.capture_value
             self.direction = arm.instrument.direction
+            self.captures = arm.instrument.captures
             self.inst_shift_ff = [0] * self.width
             self.inst_po = [0] * self.width
         else:
@@ -186,13 +190,16 @@ class _AlwaysOnState:
     bit and no select of its own. The segment it sits in decides when it is in the live layout
     and when a WRITE one commits."""
 
-    __slots__ = ("name", "width", "capture_value", "direction", "inst_shift_ff", "inst_po")
+    __slots__ = (
+        "name", "width", "capture_value", "direction", "captures", "inst_shift_ff", "inst_po",
+    )
 
     def __init__(self, node: InstrumentNode):
         self.name = node.name
         self.width = node.width
         self.capture_value = node.capture_value
         self.direction = node.direction
+        self.captures = node.captures
         self.inst_shift_ff = [0] * node.width
         self.inst_po = [0] * node.width  # WRITE only; stays 0 for READ
 

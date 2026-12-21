@@ -265,14 +265,22 @@ class PDLInterpreter:
         bug this same ``self._committed_writes`` fixes. Raises :class:`PDLError` for an
         unknown ``field``."""
         scope = self._require_scope("iWrite")
+        name = scope.instrument_name
         if field is None:
-            self._pending_writes[scope.name] = value
+            pending = value
         else:
-            low, high = _resolve_field(self._graph, scope.name, field)
-            current = self._pending_writes.get(scope.name, self._committed_writes.get(scope.name, 0))
-            self._pending_writes[scope.name] = _set_bit_range(current, low, high, value)
-        self._queued[scope.name] = None
-        self.history.append(PdlWriteStmt(field if field is not None else scope.name, value))
+            low, high = _resolve_field(self._graph, name, field)
+            current = self._pending_writes.get(name, self._committed_writes.get(name, 0))
+            pending = _set_bit_range(current, low, high, value)
+        instrument = next((i for i in iter_instruments(self._graph.chain) if i.name == name), None)
+        if instrument is not None and pending in instrument.forbidden:
+            raise PDLError(
+                f"{name} must never take {pending:#b} (a 1500 WIR's serial instruction, "
+                "behind the TAP)"
+            )
+        self._pending_writes[name] = pending
+        self._queued[name] = None
+        self.history.append(PdlWriteStmt(field if field is not None else name, value))
 
     def iRead(self, expected: int, field: Optional[str] = None) -> None:
         """Queue an expected value for the next ``iApply`` -- populates the emitted ``ShiftDR``'s
@@ -291,10 +299,11 @@ class PDLInterpreter:
         scope = self._require_scope("iRead")
         low = high = None
         if field is not None:
-            low, high = _resolve_field(self._graph, scope.name, field)
-        self._pending_reads.setdefault(scope.name, []).append((expected, low, high))
-        self._queued[scope.name] = None
-        self.history.append(PdlReadStmt(field if field is not None else scope.name, expected))
+            low, high = _resolve_field(self._graph, scope.instrument_name, field)
+        name = scope.instrument_name
+        self._pending_reads.setdefault(name, []).append((expected, low, high))
+        self._queued[name] = None
+        self.history.append(PdlReadStmt(field if field is not None else name, expected))
 
     def iRunLoop(self, count: int, *, sck_port: Optional[str] = None) -> None:
         """Not deferred like ``iWrite``/``iRead``: a "wait N cycles" has no pending value
@@ -388,7 +397,7 @@ class PDLInterpreter:
         back on the next scan through its live segment, until the next write to it.
         """
         scope = self._require_scope("iApply")
-        scans = self._plan_scans(self._queued or [scope.name])
+        scans = self._plan_scans(self._queued or [scope.instrument_name])
         self.history.append(PdlApplyStmt())
         self._queued.clear()
         ops: list[Union[ShiftDR, GotoState]] = []

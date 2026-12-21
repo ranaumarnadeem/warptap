@@ -5,6 +5,25 @@ implementation stage.
 
 ## [Unreleased]
 
+### Added
+
+- **IEEE 1500 wrappers behind the TAP** (`warptap.wsp_tap`), the IEEE 1687 way. A chain of
+  wrappers' WSPs (WSI to WSO through each, the other signals shared) becomes a segment of the
+  IJTAG network behind a SIB: `wsp_segment(name, wrappers, link)` gives the SIB and the
+  instance tree, and PDL sets each wrapper's instruction, `iTarget u_a.WIR; iWrite <code>;
+  iApply`. The segment is a ScanMux with a `link` (`Wsp1500Link`, the host's WSP port names
+  and which reach the wrappers inverted): its select register drives SelectWIR, value 1 puts
+  the WIRs on the path and 0 the WBYs. Both are external registers (`InstrumentNode.external`,
+  no cells inserted); a WIR keeps its shift stage at Capture-DR (`captures=False`). The new
+  `rtl/wsp_link.v` drives WSI, ShiftWR, CaptureWR and UpdateWR from the TAP while the segment
+  is live (UpdateWR only while it stays on the WIRs), WRCK from TCK and WRSTN from the
+  network's reset. The integrity program tests each WIR and WBY like any register; the ICL
+  writes them as plain registers. Only the wrappers' parallel instructions and WS_BYPASS keep
+  the length fixed: `check_parallel` refuses a serial one. Reading such ICL back gives plain
+  registers, not the link.
+- `ModuleInstance.instrument`: the instrument a node addresses when it isn't its name, so
+  `u_a.WIR` addresses the instrument `u_a_WIR`.
+
 ## [0.0.10] - 2026-12-18
 
 ### Added

@@ -121,6 +121,7 @@ _INSTRUMENT_WRITE = "instrument_write"
 _INSTRUMENT_WRITE_CLR = "instrument_write_clr"
 _TCK_RESET_SYNC = "tck_reset_sync"
 _SCAN_MUX_CELL = "scan_mux_cell"
+_WSP_LINK = "wsp_link"
 
 # Must match rtl/tap_core.v's own parameter defaults: its IR width and opcodes are never
 # overridden on the hierarchical instance (same reasoning as bsr_insert.py's
@@ -155,6 +156,11 @@ def _cell_name(slot: ChainSlot) -> str:
     return f"warptap_{slot.sib_name}"
 
 
+def _link_cell_name(mux: ScanMuxNode) -> str:
+    """The ``wsp_link`` cell of a mux that reaches a 1500 wrapper chain."""
+    return f"warptap_link_{mux.mux_name}"
+
+
 def _arm_stem(mux_cell: str, k: int) -> str:
     """The stem of the bit cells' names of arm ``k``'s instrument."""
     return f"{mux_cell}_arm{k}"
@@ -177,6 +183,10 @@ def _chain_cells(chain: tuple[ChainSlot, ...]) -> Iterator[tuple[str, str]]:
         if isinstance(slot, InstrumentNode):
             yield from _bit_cells(cell, slot, f"always-on instrument {slot.name!r}")
         elif isinstance(slot, ScanMuxNode):
+            if slot.link is not None:  # the wrappers' registers are the host's
+                yield _link_cell_name(slot), f"1500 link of ScanMux {slot.mux_name!r}"
+                yield cell, f"ScanMux {slot.mux_name!r}"
+                continue
             for k, arm in enumerate(slot.arms):
                 if arm.nested:
                     yield from _chain_cells(arm.nested)
@@ -420,6 +430,101 @@ def _insert_leaf_instrument_bits(
     return prev_inst_so
 
 
+# rtl/wsp_link.v's INVERT bits, in icl_emit_1500.ROLES order.
+_LINK_ROLES = ("wsi", "wso", "shiftwr", "capturewr", "updatewr", "selectwir", "wrck", "wrstn")
+
+
+def _insert_wsp_link(
+    netlist: Netlist,
+    top_mod: Module,
+    slot: ScanMuxNode,
+    *,
+    nested_si_bits: list[Bit],
+    select_bits: list,
+    arm_active_bits: list[Bit],
+    arm_select_bits: list[Bit],
+    tck_bits: list[Bit],
+    trst_n_bits: list[Bit],
+    clr_n_bits: list[Bit] | None,
+    capture_dr_bits: list[Bit],
+    shift_dr_bits: list[Bit],
+    update_dr_bits: list[Bit],
+    port_bits_by_name: dict[str, list[Bit]],
+    detached_bits_by_port: dict[str, list[Bit]],
+    yosys_command: str | None,
+) -> list[Bit]:
+    """The ``wsp_link`` cell between ``slot`` (a mux with a link) and the host's 1500 wrapper
+    chain: it drives the host's WSI, SelectWIR, ShiftWR, CaptureWR, UpdateWR, WRCK and WRSTN
+    ports in place of their old drivers (as a WRITE cell drives its bound port) and reads WSO.
+    Returns the mux's ``arm_so``: WSO for every arm."""
+    link = slot.link
+    assert link is not None
+    unknown = set(link.inverted) - set(_LINK_ROLES)
+    if unknown:
+        raise SibInsertError(
+            f"ScanMux {slot.mux_name!r}: no 1500 role {sorted(unknown)} to invert"
+        )
+    wir = next(k for k, arm in enumerate(slot.arms) if arm.values[0] == 1)
+    invert = sum(1 << k for k, role in enumerate(_LINK_ROLES) if role in link.inverted)
+    cell = _link_cell_name(slot)
+    module_type = f"warptap_wsp_link_{slot.mux_name}"
+    raw = ingest_with_params(
+        [_RTL_DIR / f"{_WSP_LINK}.v"], _WSP_LINK, {"INVERT": invert},
+        yosys_command=yosys_command,
+    )
+    mod = netlist.add_module(module_type, raw["modules"][_WSP_LINK])
+    mod.data.get("attributes", {}).pop("top", None)
+    mod.set_module_attribute("keep_hierarchy", 1)
+    mod.set_module_attribute("keep", 1)
+
+    if link.wso not in port_bits_by_name or len(port_bits_by_name[link.wso]) != 1:
+        raise SibInsertError(
+            f"ScanMux {slot.mux_name!r}: the host has no 1-bit port {link.wso!r} (WSO)"
+        )
+    driven: dict[str, list[Bit]] = {}
+    for role in _LINK_ROLES:
+        if role == "wso":
+            continue
+        port = link.port(role)
+        if port not in port_bits_by_name or len(port_bits_by_name[port]) != 1:
+            raise SibInsertError(
+                f"ScanMux {slot.mux_name!r}: the host has no 1-bit port {port!r} ({role})"
+            )
+        if port in detached_bits_by_port:
+            raise SibInsertError(
+                f"ScanMux {slot.mux_name!r}: port {port!r} ({role}) is driven twice"
+            )
+        detached_bits_by_port[port] = top_mod.detach_port(port)
+        driven[role] = [detached_bits_by_port[port][0]]
+    arm_so = top_mod.new_wire(1, name=f"{cell}_arm_so")
+    top_mod.add_cell(
+        cell,
+        module_type,
+        port_directions={
+            "select": "input", "wir_active": "input", "wir_select": "input",
+            "capture_dr": "input", "shift_dr": "input", "update_dr": "input",
+            "tck": "input", "trst_n": "input", "clr_n": "input",
+            "nested_si": "input", "arm_so": "output", "wso": "input",
+            **{role: "output" for role in driven},
+        },
+        connections={
+            "select": select_bits,
+            "wir_active": arm_active_bits[wir : wir + 1],
+            "wir_select": arm_select_bits[wir : wir + 1],
+            "capture_dr": capture_dr_bits, "shift_dr": shift_dr_bits,
+            "update_dr": update_dr_bits,
+            "tck": tck_bits, "trst_n": trst_n_bits,
+            "clr_n": clr_n_bits if clr_n_bits is not None else ["1"],
+            "nested_si": nested_si_bits, "arm_so": arm_so,
+            "wso": [port_bits_by_name[link.wso][0]],
+            **driven,
+        },
+        attributes={"warptap_mux_name": slot.mux_name, "warptap_wsp_link": 1},
+    )
+    top_mod.set_keep(cell_name=cell)
+    return arm_so * len(slot.arms)
+
+
 def _insert_chain(
     netlist: Netlist,
     top_mod: Module,
@@ -533,7 +638,20 @@ def _insert_chain(
 
             # Pass 2: the actual per-arm wiring, now that the mux's own module is imported.
             arm_so_bits: list[Bit] = []
-            for k, arm in enumerate(slot.arms):
+            if slot.link is not None:
+                # A 1500 wrapper chain: both arms are the host's WSI..WSO path, no cells here.
+                arm_so_bits = _insert_wsp_link(
+                    netlist, top_mod, slot,
+                    nested_si_bits=nested_si_bits, select_bits=select_bits,
+                    arm_active_bits=arm_active_bits, arm_select_bits=arm_select_bits,
+                    tck_bits=tck_bits, trst_n_bits=trst_n_bits, clr_n_bits=clr_n_bits,
+                    capture_dr_bits=capture_dr_bits, shift_dr_bits=shift_dr_bits,
+                    update_dr_bits=update_dr_bits,
+                    port_bits_by_name=port_bits_by_name,
+                    detached_bits_by_port=detached_bits_by_port,
+                    yosys_command=yosys_command,
+                )
+            for k, arm in enumerate(() if slot.link is not None else slot.arms):
                 arm_owner_desc = f"ScanMux {slot.mux_name!r} arm {k}"
                 if arm.nested:
                     # Mirrors the hierarchy-SibNode case just below: a nested chain's own
