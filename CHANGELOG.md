@@ -5,6 +5,8 @@ implementation stage.
 
 ## [Unreleased]
 
+## [0.0.12] - 2026-12-22
+
 ### Added
 
 - **The IEEE 1500 integrity test through the TAP** (`warptap.wsp_tap_integrity`).
