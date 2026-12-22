@@ -5,6 +5,20 @@ implementation stage.
 
 ## [Unreleased]
 
+### Added
+
+- **The IEEE 1500 integrity test through the TAP** (`warptap.wsp_tap_integrity`).
+  `build_integrity_program(..., wsp_chains={segment: wrappers})` models a wrapper chain behind
+  the TAP as it is (`WspChainArm`, stepped every TCK as `rtl/wsp_link.v` drives it), and runs
+  the chain's 1500 test through the TAP before `tms_reset`: `wsp_<segment>_reset`,
+  `_wir_length`, `_<wrapper>_code_<bits>` for every WIR code, the serial ones included (their
+  boundary register on the path, scanned three times), and `_close`. So the program now sees
+  the WIR decode, the serial paths and a boundary cell that captures where it should hold.
+  A cell that holds where it should capture can't show: its functional input is unknown.
+  `wsp_wir_reset=True` for wrappers whose WRSTN clears the WIR's shift stage too.
+  `SibNetworkRegister(graph, chains=...)` and `SibNetworkRegister.end_tck()` back it; without
+  `wsp_chains` programs are unchanged. Mode programs still refuse a serial instruction.
+
 ## [0.0.11] - 2026-12-21
 
 ### Added

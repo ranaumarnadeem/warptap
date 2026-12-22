@@ -37,7 +37,7 @@ from warptap.tap_fsm import TapState
 from warptap.tap_ir import GotoState, ShiftIR, bits_to_int
 from warptap.tap_ir_play import shift_op_ranges, to_cycles
 from warptap.tap_model import OPCODE_IJTAG_ACCESS, TapModel
-from warptap.wsp1500_model import Wrapper1500
+from warptap.wsp1500_model import INPUT, OUTPUT, WbrCell, Wrapper1500
 from warptap.wsp_tap import WspTapError, check_parallel, wir_name, wsp_segment
 from warptap.yosys_io import ingest, write_verilog_from_json
 
@@ -299,3 +299,114 @@ def test_a_serial_instruction_would_break_the_segment(
     ops, _ = _program(unguarded, [{"u_a.WIR": 0b001}, {"u_a.WBY": (None, 0)}, {"u_b.WIR": 0b010}])
     with pytest.raises(AssertionError, match=r"row \d+ .*: RTL|tdo reads 'x'"):
         _cross_simulate(unguarded, ops, fixtures_dir, iverilog_command, vvp_command)
+
+
+# --- the 1500 integrity test through the TAP (warptap.wsp_tap_integrity) ----------------------
+
+# The fixture's wrappers as they are: a 2-cell boundary register, an input cell then an
+# output cell, WSI side first.
+_WITH_CELLS = tuple(
+    Wrapper1500(w.name, ((WbrCell("i", INPUT), WbrCell("o", OUTPUT)),)) for w in _WRAPPERS
+)
+
+
+def _wsp_program(design: _Design):
+    from warptap.tap_integrity import TapConfig, build_integrity_program
+
+    return build_integrity_program(
+        design.graph,
+        design.root,
+        tap=TapConfig(ijtag_access_opcode=OPCODE_IJTAG_ACCESS),
+        wsp_chains={"wsp": _WITH_CELLS},
+        wsp_wir_reset=True,
+    )
+
+
+def _play(design, program, fixtures_dir, iverilog_command, vvp_command):
+    from warptap.tap_integrity import check_integrity
+
+    rows = [(c.tms, c.tdi, c.trst_n, c.trst_n) for c in program.cycles]
+    samples = _simulate(design, rows, fixtures_dir, iverilog_command, vvp_command)
+    return check_integrity(program, [s[0][5] for s in samples])
+
+
+def _compared(program, prefix: str) -> int:
+    return sum(c.care for c in program.cycles if c.test.startswith(prefix))
+
+
+def test_the_wsp_tests_load_every_code_through_the_tap_and_pass(
+    design, fixtures_dir, iverilog_command, vvp_command
+) -> None:
+    """With the wrappers given, the program runs their 1500 integrity test through the TAP --
+    every WIR code, the serial ones too, their boundary registers on the path -- and the
+    RTL passes it, the network's own tests included."""
+    program = _wsp_program(design)
+    names = [test.name for test in program.tests]
+    wsp = [name for name in names if name.startswith("wsp_wsp_")]
+    assert wsp[:2] == ["wsp_wsp_reset", "wsp_wsp_wir_length"]
+    assert wsp[-1] == "wsp_wsp_close"
+    for wrapper in ("u_a", "u_b"):
+        for code in range(8):
+            assert f"wsp_wsp_{wrapper}_code_{code:03b}" in wsp
+    assert names[-1] == "tms_reset"
+    result = _play(design, program, fixtures_dir, iverilog_command, vvp_command)
+    assert result.passed, result.failures[:5]
+    # The boundary registers' bits: a serial code's scans compare more than a bypass code's.
+    assert _compared(program, "wsp_wsp_u_a_code_001") > _compared(program, "wsp_wsp_u_a_code_000")
+
+
+def test_without_wrappers_the_program_is_as_before(design) -> None:
+    """No wsp_chains: no wsp_ test, and every cycle as the external registers predict."""
+    from warptap.tap_integrity import TapConfig, build_integrity_program
+
+    plain = build_integrity_program(
+        design.graph, design.root, tap=TapConfig(ijtag_access_opcode=OPCODE_IJTAG_ACCESS)
+    )
+    assert not any(t.name.startswith("wsp_") for t in plain.tests)
+    with_chain = _wsp_program(design)
+    shared = len(plain.cycles) - sum(1 for c in plain.cycles if c.test == "tms_reset")
+    # The network's own tests come out the same cycle for cycle; only bits the chain model
+    # can't know (none here, its WIRs reset) could lose their care.
+    assert with_chain.cycles[:shared] == plain.cycles[:shared]
+
+
+# Each a wrapper that differs from a 1500 one where only the WSP tests look.
+_MUTANTS = {
+    # WS_EXTEST not decoded as serial: its scans show WBY, not the boundary register.
+    "serial_decode": (
+        "wire serial = (wir == 3'b001) || (wir == 3'b100);",
+        "wire serial = (wir == 3'b100);",
+    ),
+    # The boundary register doesn't shift.
+    "wbr_shift": ("wbr <= {wbr[0], wsi};", "wbr <= wbr;"),
+    # The output cell captures in a serial instruction where it should hold (WS_EXTEST).
+    # (A cell that holds where it should capture can't show: what it should capture, its
+    # functional input, is unknown to the program.)
+    "serial_hold": (
+        "wire hold_out = extest || (serial && !capturing);",
+        "wire hold_out = (serial && !capturing);",
+    ),
+}
+
+
+@pytest.mark.parametrize("mutant", sorted(_MUTANTS))
+def test_a_wrapper_wrong_where_only_the_wsp_tests_look_fails_them(
+    mutant, tmp_path, design, fixtures_dir, yosys_command, iverilog_command, vvp_command
+) -> None:
+    old, new = _MUTANTS[mutant]
+    text = (fixtures_dir / f"{_TOP}.v").read_text(encoding="utf-8")
+    assert text.count(old) == 1
+    (tmp_path / f"{_TOP}.v").write_text(text.replace(old, new), encoding="utf-8")
+    from warptap.tap_integrity import TapConfig, build_integrity_program
+
+    wrong = _insert(tmp_path, yosys_command)
+    program = _wsp_program(design)
+    # The network's tests alone pass on it: it is the WSP tests that see it.
+    network_only = build_integrity_program(
+        design.graph, design.root, tap=TapConfig(ijtag_access_opcode=OPCODE_IJTAG_ACCESS)
+    )
+    plain = _play(wrong, network_only, fixtures_dir, iverilog_command, vvp_command)
+    assert plain.passed, plain.failures[:5]
+    result = _play(wrong, program, fixtures_dir, iverilog_command, vvp_command)
+    assert not result.passed
+    assert all(f.test.startswith("wsp_wsp_") for f in result.failures), result.failures[:5]

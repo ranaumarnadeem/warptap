@@ -15,13 +15,15 @@ network's reset WRSTN, and the TAP's DR strobes ShiftWR, CaptureWR and UpdateWR 
 segment is live. Reset leaves the select at 0 (the WBYs) and every WIR at WS_BYPASS.
 
 Only the wrappers' parallel instructions and WS_BYPASS keep the WBYs on the WSO path; a
-serial one (WS_EXTEST, WS_INTEST) puts the boundary register there, a length the network
-doesn't model. :func:`check_parallel` refuses one.
+serial one (WS_EXTEST, WS_INTEST) puts the boundary register there, a length these external
+registers don't model. :func:`check_parallel` refuses one. The integrity program can still
+load them: given the wrappers it models the chain as it is (:class:`WspChainArm`) and runs
+their 1500 test through the TAP (:mod:`warptap.wsp_tap_integrity`).
 """
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Optional, Sequence, cast
 
 from warptap.errors import WarptapError
 from warptap.icl_model import (
@@ -33,7 +35,7 @@ from warptap.icl_model import (
     SibNode,
     Wsp1500Link,
 )
-from warptap.wsp1500_model import Wrapper1500
+from warptap.wsp1500_model import Value, Wrapper1500, Wsp1500Chain, WspCycle
 
 
 class WspTapError(WarptapError):
@@ -90,6 +92,84 @@ def wsp_segment(
         for w in wrappers
     )
     return SibNode(f"{name}_sib", None, nested=(mux,)), tree
+
+
+class WspChainArm:
+    """The wrapper chain a linked ScanMux reaches, as
+    :class:`~warptap.sib_model.SibNetworkRegister` steps it (its ``chains``): a
+    :class:`~warptap.wsp1500_model.Wsp1500Chain` driven by ``rtl/wsp_link.v``'s signals, one
+    step a TCK, WRCK being TCK. ``cfi`` is every boundary cell's functional input: 0, 1, or
+    None for unknown. Unlike the arms' external registers it models the boundary registers a
+    serial instruction puts on the path.
+
+    WRSTN clears each WIR's update stage and WBY (:meth:`reset`); with ``wir_reset`` its
+    shift stage too (FaultFlow's ``[wrap] wir_reset``), else that is unknown after."""
+
+    def __init__(
+        self,
+        wrappers: Sequence[Wrapper1500],
+        cfi: Optional[int] = None,
+        *,
+        wir_reset: bool = False,
+    ) -> None:
+        self.wrappers = tuple(wrappers)
+        self.chain = Wsp1500Chain(self.wrappers)
+        self._cfis = [tuple([cfi] * len(w.cells)) for w in self.wrappers]
+        self.wir_reset = wir_reset
+        self.stepped = False
+
+    def step(
+        self,
+        *,
+        selectwir: int,
+        shiftwr: int = 0,
+        capturewr: int = 0,
+        updatewr: int = 0,
+        wsi: Value = 0,
+        wrstn: int = 1,
+    ) -> None:
+        """One TCK: the WSP's signals as ``rtl/wsp_link.v`` drives them (``wsi`` may be
+        None, an unknown bit)."""
+        cycle = WspCycle(
+            wrstn=wrstn, selectwir=selectwir, shiftwr=shiftwr, capturewr=capturewr,
+            updatewr=updatewr, wsi=cast(int, wsi),
+        )
+        self.chain.step(cycle, self._cfis)
+        self.stepped = True
+
+    def idle(self) -> None:
+        """A TCK with every WSP strobe low."""
+        self.step(selectwir=0)
+
+    def reset(self) -> None:
+        """A TCK with WRSTN low (the network's reset, a period of its own)."""
+        self.step(selectwir=0, wrstn=0)
+        self.stepped = False
+        for sim in self.chain.sims:
+            sim.shift = [0 if self.wir_reset else None] * sim.wrapper.ir_bits
+
+    def wso(self, selectwir: int) -> Value:
+        """The chain's WSO now, before the coming edge."""
+        return self.chain.wso(WspCycle(selectwir=selectwir), self._cfis)
+
+    def length(self, selectwir: int) -> int:
+        """The bits the chain puts on the path: every WIR with SelectWIR, else each
+        wrapper's WBY, or its boundary register under a serial instruction."""
+        total = 0
+        for sim in self.chain.sims:
+            if selectwir:
+                total += sim.wrapper.ir_bits
+                continue
+            name = sim.instruction
+            if name is None:
+                raise WspTapError(f"{sim.wrapper.name}'s instruction is unknown: no length")
+            serial = sim.wrapper.instruction(name).serial
+            total += len(sim.wrapper.cells) if serial else 1
+        return total
+
+    def instructions(self) -> tuple[Optional[str], ...]:
+        """Each wrapper's instruction in force (None while unknown)."""
+        return tuple(sim.instruction for sim in self.chain.sims)
 
 
 def serial_codes(wrapper: Wrapper1500) -> frozenset:

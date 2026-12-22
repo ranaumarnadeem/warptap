@@ -151,3 +151,27 @@ Only the parallel instructions and WS_BYPASS keep the WBYs on WSO. A serial one 
 WS_INTEST) would put the boundary register there, a length the network doesn't model: PDL
 refuses to write one (`forbidden`), and so does `check_parallel`. The ICL writes the WIRs and
 WBYs as plain registers; reading it back gives those, not the link.
+
+### The 1500 test through the TAP
+
+Loading parallel instructions alone, the integrity program can't see the WIR's decode or the
+serial paths. Give it the wrappers, boundary cells and all, and it runs their own 1500 test
+through the TAP too:
+
+```python
+program = build_integrity_program(
+    graph, root, tap=TapConfig(ijtag_access_opcode=0b1000),
+    wsp_chains={"wsp": wrappers},  # the segment's name, the wrappers WSI side first
+    wsp_wir_reset=True,            # WRSTN clears each WIR's shift stage too
+)
+```
+
+The model then steps the chain (`WspChainArm`) every TCK and follows its length as the
+instructions change it. The `wsp_<segment>_*` tests, after a TRST: the bypass registers'
+length (`reset`), the WIRs' (`wir_length`), then every WIR code of each wrapper, the others in
+WS_BYPASS (`<wrapper>_code_<bits>`): the data register it selects scanned with a tail, the
+WBY twice, a serial instruction's boundary register three times, so a cell that captures
+where it should hold shows. Last, `close` leaves WS_BYPASS everywhere and the SIB closed.
+The boundary cells' functional inputs are unknown to the program (no care), so a cell that
+holds where it should capture can't show; nor can the pin-level `held_update`,
+`capture_update` and `wby_hold`, which need a scan without a capture or an update.

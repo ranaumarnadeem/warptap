@@ -1,12 +1,18 @@
 // Fixture for tests/test_wsp_tap_cross_sim.py: two IEEE 1500 wrappers' WSPs, u_a then u_b,
 // chained WSI -> u_a -> u_b -> WSO with the other WSP signals shared, as a SoC's glue chains
 // them. Each has the WSP's registers: the WIR, a 3-bit shift stage (WSI into bit 0, reset by
-// WRSTN) and an update stage on WRCK's falling edge, the 1-bit WBY, and a 2-bit stand-in for
-// the boundary register, which WSO shows under a serial instruction (WS_EXTEST 001,
-// WS_INTEST 100): a network that ever committed one would see the wrong length. wir_a/wir_b show
+// WRSTN) and an update stage on WRCK's falling edge, the 1-bit WBY, and a 2-cell boundary
+// register (an input cell then an output cell, WSI side first, not reset), which WSO shows
+// under a serial instruction (WS_EXTEST 001, WS_INTEST 100). The cells behave as
+// warptap.wsp1500_model's: shifting in a serial instruction while ShiftWR is 1 and the WIR
+// deselected; else a cell holds where its mode holds it (an input cell in INTEST, an output
+// cell in EXTEST) and, in a serial instruction, unless CaptureWR is 1 with the WIR
+// deselected, and takes its functional input (CFI, fixed here) otherwise. wir_a/wir_b show
 // the update stages, the instruction in force. wrst is active high: the wrappers' WRSTN is
 // its inverse, the case Wsp1500Link.inverted covers.
-module wsp_cell (
+module wsp_cell #(
+    parameter [1:0] CFI = 2'b10
+) (
     input  wire wrck,
     input  wire wrstn,
     input  wire selectwir,
@@ -19,8 +25,13 @@ module wsp_cell (
 );
     reg [2:0] shift;
     reg wby;
-    reg [1:0] wbr;
+    reg [1:0] wbr;  // wbr[0] the input cell, nearest WSI; wbr[1] the output cell
     wire serial = (wir == 3'b001) || (wir == 3'b100);
+    wire intest = (wir == 3'b010) || (wir == 3'b100);
+    wire extest = (wir == 3'b001) || (wir == 3'b011);
+    wire capturing = capturewr && !selectwir;
+    wire hold_in = intest || (serial && !capturing);
+    wire hold_out = extest || (serial && !capturing);
 
     always @(posedge wrck or negedge wrstn) begin
         if (!wrstn) begin
@@ -29,12 +40,21 @@ module wsp_cell (
         end else begin
             if (selectwir && shiftwr)
                 shift <= {shift[1:0], wsi};
-            if (!selectwir && shiftwr && serial)
-                wbr <= {wbr[0], wsi};
             if (!selectwir && shiftwr)
                 wby <= wsi;
             else if (!selectwir && capturewr)
                 wby <= 1'b0;
+        end
+    end
+
+    always @(posedge wrck) begin
+        if (serial && !selectwir && shiftwr)
+            wbr <= {wbr[0], wsi};
+        else begin
+            if (!hold_in)
+                wbr[0] <= CFI[0];
+            if (!hold_out)
+                wbr[1] <= CFI[1];
         end
     end
 

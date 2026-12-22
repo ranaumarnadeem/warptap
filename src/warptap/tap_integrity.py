@@ -491,9 +491,19 @@ def build_integrity_program(
     write_gate: bool = True,
     boundary: Optional[BsrPlan] = None,
     reset_pins: Optional[Mapping[str, int]] = None,
+    wsp_chains: Optional[Mapping[str, Sequence[Any]]] = None,
+    wsp_wir_reset: bool = False,
 ) -> IntegrityProgram:
     """The integrity program for ``graph`` (and ``root``, its dotted-address tree, for the
     write/readback tests) behind a TAP configured as ``tap``.
+
+    ``wsp_chains``: for a linked ScanMux (:mod:`warptap.wsp_tap`), by its name, the IEEE
+    1500 wrappers (:class:`~warptap.wsp1500_model.Wrapper1500`, WSI side first, with their
+    boundary cells) of the chain it reaches. The program then models that chain as it is,
+    its boundary registers included, and before ``tms_reset`` runs its 1500 integrity test
+    through the TAP (:mod:`warptap.wsp_tap_integrity`), every WIR code loaded.
+    ``wsp_wir_reset``: the network's reset clears each WIR's shift stage too (else the
+    program takes it as unknown after a reset).
 
     ``boundary`` is the two-state plan ``insert_bsr`` gave the design, with a ``tap`` that
     ``has_boundary``: the program is then version 2, driving every boundary input pin and
@@ -544,6 +554,23 @@ def build_integrity_program(
         network_hold=network_hold,
         write_gate=write_gate,
     )
+    chains = dict(wsp_chains or {})
+    if chains:
+        from warptap.wsp_tap_integrity import wsp_tap_tests
+
+        network = select_instruction(tap.network_opcode(), ir_width=tap.ir_width)
+        for segment, wrappers in chains.items():
+            # Before tms_reset, which stays last.
+            tests[-1:-1] = wsp_tap_tests(
+                graph,
+                segment,
+                wrappers,
+                tap,
+                margin=margin,
+                exhaustive_opcodes=exhaustive_opcodes,
+                lead_in=TRST_LEAD_IN,
+                network_select=network,
+            )
     if boundary is not None:
         # Before tms_reset, which stays last.
         tests[-1:-1] = _boundary_tests(graph, tap, boundary, margin, resets)
@@ -554,6 +581,8 @@ def build_integrity_program(
         PhysicalGraph(chain=_recaptured(graph.chain, high)),
         boundary,
         resets,
+        chains,
+        wsp_wir_reset,
     )
     return IntegrityProgram(tap=tap, tests=tuple(tests), cycles=tuple(cycles), pins=pins)
 
@@ -1356,15 +1385,26 @@ def _expected_cycles(
     high: PhysicalGraph,
     boundary: Optional[BsrPlan] = None,
     resets: Optional[Mapping[str, int]] = None,
+    chains: Optional[Mapping[str, Sequence[Any]]] = None,
+    wir_reset: bool = False,
 ) -> tuple[list[TckCycle], tuple[PinColumn, ...]]:
-    """Step two lockstep models (live instruments capturing all 0s / all 1s, and the
-    design driving its boundary outputs 0 / 1) through every test, one TCK cycle at a time.
-    Also checks each PDL read expectation against them."""
+    """Step two lockstep models (live instruments capturing all 0s / all 1s, the design
+    driving its boundary outputs 0 / 1, and a 1500 wrapper chain's boundary cells taking 0 /
+    1) through every test, one TCK cycle at a time. Also checks each PDL read expectation
+    against them."""
     pairs = []
     registers: list[TwoStateBoundaryRegister] = []
     for graph, core in ((low, 0), (high, 1)):
         model = tap.model()
-        network = SibNetworkRegister(graph)
+        arms = None
+        if chains:
+            from warptap.wsp_tap import WspChainArm
+
+            arms = {
+                name: WspChainArm(wrappers, cfi=core, wir_reset=wir_reset)
+                for name, wrappers in chains.items()
+            }
+        network = SibNetworkRegister(graph, arms)
         model.register_data_register(model.network_instruction, network)
         if graph.chain and tap.ijtag_access_opcode is None:
             model.register_data_register(Instruction.SAMPLE_PRELOAD, _NetworkTail(network))
@@ -1407,10 +1447,14 @@ def _expected_cycles(
 
 def _tick(pairs: list, tms: int, tdi: int, test: str) -> TckCycle:
     shift = pairs[0][0].state in (TapState.SHIFT_IR, TapState.SHIFT_DR)
-    low_tdo, high_tdo = (model.tick(tms, tdi) for model, _network in pairs)
-    return TckCycle(
-        tms, tdi, 1, shift, low_tdo if shift else 0, shift and low_tdo == high_tdo, test
-    )
+    tdos = []
+    for model, network in pairs:
+        tdos.append(model.tick(tms, tdi))
+        network.end_tck()
+    low_tdo, high_tdo = tdos
+    # A 1500 wrapper chain's register may be unknown (None): no care.
+    care = shift and low_tdo == high_tdo and low_tdo is not None
+    return TckCycle(tms, tdi, 1, shift, int(low_tdo or 0) if shift else 0, care, test)
 
 
 def _check_reads(test: IntegrityTest, cycles: Sequence[TckCycle]) -> None:

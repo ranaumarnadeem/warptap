@@ -52,7 +52,7 @@ TDO (``shift_unselected``).
 
 from __future__ import annotations
 
-from typing import List, NamedTuple, Optional, Union
+from typing import Iterator, List, Mapping, NamedTuple, Optional, Union
 
 from warptap.icl_model import (
     InstrumentDirection,
@@ -175,7 +175,7 @@ class _ArmState:
 
 
 class _MuxSlotState:
-    __slots__ = ("mux_name", "select_width", "shift_ff", "po", "arms")
+    __slots__ = ("mux_name", "select_width", "shift_ff", "po", "arms", "chain")
 
     def __init__(self, node: ScanMuxNode):
         self.mux_name = node.mux_name
@@ -183,6 +183,9 @@ class _MuxSlotState:
         self.shift_ff = [0] * node.select_width
         self.po = [0] * node.select_width
         self.arms = [_ArmState(arm) for arm in node.arms]
+        # A linked mux's wrapper chain (SibNetworkRegister's ``chains``): both arms' content
+        # then, stepped every TCK; None keeps the arms' own registers.
+        self.chain = None
 
 
 class _AlwaysOnState:
@@ -210,6 +213,34 @@ class _CellRef(NamedTuple):
                           # _SlotState's own single sib_shift_ff (never for a mux or an arm)
 
 
+class _ChainRef(NamedTuple):
+    """A linked mux's wrapper chain on the scan path: all its current bits, WSI to WSO, as
+    one entry of the live layout (its length depends on the wrappers' instructions)."""
+
+    slot: _MuxSlotState
+
+    @property
+    def wir(self) -> int:
+        """SelectWIR: the mux's select at value 1 (the layout lists it only while live)."""
+        return int(_value_of(self.slot.po) == 1)
+
+
+def _muxes(slots: List) -> Iterator[_MuxSlotState]:
+    """Every mux state in ``slots``, nested ones included."""
+    for slot in slots:
+        if isinstance(slot, _MuxSlotState):
+            yield slot
+            for arm in slot.arms:
+                if arm.children is not None:
+                    yield from _muxes(arm.children)
+        elif isinstance(slot, _SlotState) and slot.children is not None:
+            yield from _muxes(slot.children)
+
+
+def _width(ref) -> int:
+    return ref.slot.chain.length(ref.wir) if isinstance(ref, _ChainRef) else 1
+
+
 class SibNetworkRegister:
     """Models the whole inserted network as one ``DataRegister``, matching how ``tap_core.v``
     sees it: a single serial path from TDI, through every slot in ``graph.chain`` order
@@ -217,8 +248,30 @@ class SibNetworkRegister:
     a mux, into its currently-matched arm's own content -- to ``external_dr_tdo``. An always-on
     slot puts its cells on that path wherever its chain is on it."""
 
-    def __init__(self, graph: PhysicalGraph):
+    def __init__(self, graph: PhysicalGraph, chains: Optional[Mapping[str, object]] = None):
+        """``chains``: for a linked ScanMux (``ScanMuxNode.link``), by its name, the model of
+        the IEEE 1500 wrapper chain it reaches (:class:`~warptap.wsp_tap.WspChainArm`), in
+        place of its arms' external WIR and WBY registers: it puts each wrapper's WIR, WBY
+        or, under a serial instruction, boundary register on the path, and is stepped every
+        TCK, WRCK being TCK (:meth:`end_tck` steps it in the TCKs the network doesn't)."""
         self._slots: List[_ChainState] = _make_chain(graph.chain)
+        self._chains: list = []
+        wanted = dict(chains or {})
+        for mux in _muxes(self._slots):
+            if mux.mux_name in wanted:
+                mux.chain = wanted.pop(mux.mux_name)
+                self._chains.append(mux.chain)
+        if wanted:
+            raise ValueError(f"no linked ScanMux named {sorted(wanted)}")
+
+    def end_tck(self) -> None:
+        """The end of a TCK period: a wrapper chain the network didn't step in it (a TCK
+        outside Capture-DR, Shift-DR and Update-DR, or under another instruction) still sees
+        WRCK, every WSP strobe low."""
+        for chain in self._chains:
+            if not chain.stepped:
+                chain.idle()
+            chain.stepped = False
 
     def reset(self) -> None:
         """Zero every slot's and instrument bit-cell's state, matching rtl/sib_cell.v's,
@@ -234,6 +287,9 @@ class SibNetworkRegister:
             elif isinstance(slot, _MuxSlotState):
                 slot.shift_ff = [0] * slot.select_width
                 slot.po = [0] * slot.select_width
+                if slot.chain is not None:
+                    slot.chain.reset()  # WRSTN is the network's reset
+                    continue
                 for arm in slot.arms:
                     if arm.children is not None:
                         self._reset_chain(arm.children)
@@ -270,8 +326,14 @@ class SibNetworkRegister:
             if isinstance(slot, _AlwaysOnState):
                 _capture_cells(slot)
             elif isinstance(slot, _MuxSlotState):
+                if slot.chain is not None:
+                    # rtl/wsp_link.v: CaptureWR = capture_dr & select, SelectWIR = arm_active.
+                    wir = int(parent_open and _value_of(slot.po) == 1)
+                    slot.chain.step(selectwir=wir, capturewr=int(parent_open))
                 if parent_open:
                     slot.shift_ff = list(slot.po)
+                if slot.chain is not None:
+                    continue
                 matched_value = _value_of(slot.po)
                 for arm in slot.arms:
                     arm_active = parent_open and matched_value in arm.values
@@ -301,6 +363,8 @@ class SibNetworkRegister:
             if isinstance(slot, _AlwaysOnState):
                 _capture_cells(slot)
             elif isinstance(slot, _MuxSlotState):
+                if slot.chain is not None:
+                    continue  # not live: end_tck idles it
                 for arm in slot.arms:
                     if arm.children is not None:
                         self._capture_leaves(arm.children)
@@ -359,8 +423,18 @@ class SibNetworkRegister:
             elif isinstance(slot, _MuxSlotState):
                 matched_before = _value_of(slot.po)
                 matched_after = _value_of(slot.shift_ff)
+                if slot.chain is not None:
+                    # rtl/wsp_link.v: UpdateWR = update_dr & arm_select of value 1 (the mux
+                    # stays on the WIRs across the edge); the WIRs take it on WRCK's falling
+                    # edge, before the select moves.
+                    wir = parent_open and matched_before == 1
+                    slot.chain.step(
+                        selectwir=int(wir), updatewr=int(wir and matched_after == 1)
+                    )
                 if parent_open:
                     slot.po = list(slot.shift_ff)
+                if slot.chain is not None:
+                    continue
                 for arm in slot.arms:
                     arm_matched_before = parent_open and matched_before in arm.values
                     stays_matched = arm_matched_before and matched_after in arm.values
@@ -402,7 +476,9 @@ class SibNetworkRegister:
             elif isinstance(slot, _MuxSlotState):
                 matched_value = _value_of(slot.po)
                 arm = next((a for a in slot.arms if matched_value in a.values), None)
-                if arm is not None:
+                if slot.chain is not None:
+                    layout.append(_ChainRef(slot))
+                elif arm is not None:
                     if arm.children is not None:
                         layout.extend(self._live_layout_chain(arm.children))
                     else:
@@ -425,7 +501,9 @@ class SibNetworkRegister:
         return layout
 
     @staticmethod
-    def _read(ref: _CellRef) -> int:
+    def _read(ref) -> int:
+        if isinstance(ref, _ChainRef):
+            return ref.slot.chain.wso(ref.wir)  # the chain's WSO, before the edge
         if isinstance(ref.slot, _MuxSlotState):
             return ref.slot.shift_ff[ref.bit]
         if ref.bit is None:
@@ -433,8 +511,11 @@ class SibNetworkRegister:
         return ref.slot.inst_shift_ff[ref.bit]
 
     @staticmethod
-    def _write(ref: _CellRef, value: int) -> None:
-        if isinstance(ref.slot, _MuxSlotState):
+    def _write(ref, value: int) -> None:
+        if isinstance(ref, _ChainRef):
+            # rtl/wsp_link.v: ShiftWR = shift_dr & select; ``value`` is WSI.
+            ref.slot.chain.step(selectwir=ref.wir, shiftwr=1, wsi=value)
+        elif isinstance(ref.slot, _MuxSlotState):
             ref.slot.shift_ff[ref.bit] = value
         elif ref.bit is None:
             ref.slot.sib_shift_ff = value
@@ -493,8 +574,9 @@ class SibNetworkRegister:
     def live_bit_length(self) -> int:
         """How many bits are on the scan path now: on a new or reset register, the network's
         length after a reset, every SIB closed and every mux at value 0 (an arm that claims
-        value 0 is then selected, and its content counts)."""
-        return len(self._live_layout())
+        value 0 is then selected, and its content counts). A wrapper chain counts the bits
+        its wrappers put on the path now."""
+        return sum(_width(ref) for ref in self._live_layout())
 
     def tail(self) -> int:
         """The bit at the network's TDO end, what the next :meth:`shift` presents at TDO,
